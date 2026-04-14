@@ -28,7 +28,19 @@ func (a *App) handleLogin(w http.ResponseWriter, r *http.Request) {
 		MaxAge:   300, // 5 minutes
 	})
 
-	authURL := a.auth.GetAuthURL(state)
+	// PKCE: generate code verifier and store in cookie for the callback
+	verifier := a.auth.GenerateVerifier()
+	http.SetCookie(w, &http.Cookie{
+		Name:     "oauth_verifier",
+		Value:    verifier,
+		Path:     "/",
+		HttpOnly: true,
+		Secure:   false, // Set to true in production with HTTPS
+		SameSite: http.SameSiteLaxMode,
+		MaxAge:   300, // 5 minutes
+	})
+
+	authURL := a.auth.GetAuthURL(state, verifier)
 	http.Redirect(w, r, authURL, http.StatusFound)
 }
 
@@ -58,6 +70,22 @@ func (a *App) handleCallback(w http.ResponseWriter, r *http.Request) {
 		MaxAge:   -1,
 	})
 
+	// Retrieve PKCE verifier from cookie and clear it
+	verifierCookie, err := r.Cookie("oauth_verifier")
+	if err != nil {
+		log.Printf("No PKCE verifier cookie found: %v", err)
+		http.Error(w, "Invalid PKCE verifier", http.StatusBadRequest)
+		return
+	}
+	verifier := verifierCookie.Value
+	http.SetCookie(w, &http.Cookie{
+		Name:     "oauth_verifier",
+		Value:    "",
+		Path:     "/",
+		HttpOnly: true,
+		MaxAge:   -1,
+	})
+
 	// Check for error in callback
 	if errMsg := r.URL.Query().Get("error"); errMsg != "" {
 		log.Printf("OIDC error: %s - %s", errMsg, r.URL.Query().Get("error_description"))
@@ -74,7 +102,7 @@ func (a *App) handleCallback(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Exchange code for tokens and get/create user
-	user, err := a.auth.ExchangeCode(r.Context(), code)
+	user, err := a.auth.ExchangeCode(r.Context(), code, verifier)
 	if err != nil {
 		log.Printf("Error exchanging code: %v", err)
 		http.Error(w, "Authentication failed", http.StatusInternalServerError)

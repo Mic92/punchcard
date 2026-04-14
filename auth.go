@@ -84,14 +84,19 @@ func (a *AuthService) GenerateState() (string, error) {
 	return base64.URLEncoding.EncodeToString(b), nil
 }
 
-// GetAuthURL returns the OIDC authorization URL
-func (a *AuthService) GetAuthURL(state string) string {
-	return a.oauth2.AuthCodeURL(state)
+// GenerateVerifier generates a PKCE code verifier
+func (a *AuthService) GenerateVerifier() string {
+	return oauth2.GenerateVerifier()
+}
+
+// GetAuthURL returns the OIDC authorization URL with a PKCE S256 challenge
+func (a *AuthService) GetAuthURL(state, verifier string) string {
+	return a.oauth2.AuthCodeURL(state, oauth2.S256ChallengeOption(verifier))
 }
 
 // ExchangeCode exchanges authorization code for tokens and creates/updates user
-func (a *AuthService) ExchangeCode(ctx context.Context, code string) (*User, error) {
-	token, err := a.oauth2.Exchange(ctx, code)
+func (a *AuthService) ExchangeCode(ctx context.Context, code, codeVerifier string) (*User, error) {
+	token, err := a.oauth2.Exchange(ctx, code, oauth2.VerifierOption(codeVerifier))
 	if err != nil {
 		return nil, fmt.Errorf("failed to exchange code: %w", err)
 	}
