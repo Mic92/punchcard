@@ -40,10 +40,11 @@ func setupTestApp(t *testing.T) *App {
 func insertTestEntry(t *testing.T, db *sql.DB, userID int, desc string, date string, startTime, endTime time.Time, isRunning, billable bool) int {
 	t.Helper()
 
-	var startUnix, endUnix interface{}
+	var startUnix, endUnix any
 	if !startTime.IsZero() {
 		startUnix = startTime.Unix()
 	}
+
 	if !endTime.IsZero() {
 		endUnix = endTime.Unix()
 	}
@@ -57,18 +58,19 @@ func insertTestEntry(t *testing.T, db *sql.DB, userID int, desc string, date str
 	}
 
 	id, _ := result.LastInsertId()
+
 	return int(id)
 }
 
 func TestCombineDateTimeRange(t *testing.T) {
 	tests := []struct {
-		name          string
-		date          time.Time
-		start         time.Time
-		end           time.Time
-		wantBegin     string
-		wantEnd       string
-		wantDuration  time.Duration
+		name         string
+		date         time.Time
+		start        time.Time
+		end          time.Time
+		wantBegin    string
+		wantEnd      string
+		wantDuration time.Duration
 	}{
 		{
 			name:         "same day, times on correct date",
@@ -118,9 +120,11 @@ func TestCombineDateTimeRange(t *testing.T) {
 			if gotBegin != tt.wantBegin {
 				t.Errorf("begin = %s, want %s", gotBegin, tt.wantBegin)
 			}
+
 			if gotEnd != tt.wantEnd {
 				t.Errorf("end = %s, want %s", gotEnd, tt.wantEnd)
 			}
+
 			if gotDuration != tt.wantDuration {
 				t.Errorf("duration = %v, want %v", gotDuration, tt.wantDuration)
 			}
@@ -142,6 +146,7 @@ func TestExportDateMatchesEntryDate(t *testing.T) {
 
 	// Fetch entries via getEntriesForDate (the same path the export uses)
 	entryDate := time.Date(2026, 3, 2, 0, 0, 0, 0, time.Local)
+
 	entries := app.getEntriesForDate(1, entryDate)
 	if len(entries) != 1 {
 		t.Fatalf("expected 1 entry, got %d", len(entries))
@@ -164,6 +169,7 @@ func TestExportDateMatchesEntryDate(t *testing.T) {
 
 	// Duration should be preserved (1h30m)
 	gotDuration := endTime.Sub(beginTime)
+
 	wantDuration := 1*time.Hour + 30*time.Minute
 	if gotDuration != wantDuration {
 		t.Errorf("exported duration = %v, want %v", gotDuration, wantDuration)
@@ -181,6 +187,7 @@ func TestExportMidnightCrossingEntry(t *testing.T) {
 	insertTestEntry(t, app.db, 1, "Late night work", date, start, end, false, true)
 
 	entryDate := time.Date(2026, 3, 10, 0, 0, 0, 0, time.Local)
+
 	entries := app.getEntriesForDate(1, entryDate)
 	if len(entries) != 1 {
 		t.Fatalf("expected 1 entry, got %d", len(entries))
@@ -211,6 +218,7 @@ func TestExportEditedEntryPreservesDate(t *testing.T) {
 
 	// Create an entry for Wednesday via createEntry
 	wednesday := time.Date(2026, 3, 4, 0, 0, 0, 0, time.Local)
+
 	entry, err := app.createEntry(1, "Wednesday work", wednesday)
 	if err != nil {
 		t.Fatalf("failed to create entry: %v", err)
@@ -218,6 +226,7 @@ func TestExportEditedEntryPreservesDate(t *testing.T) {
 
 	// Stop the entry
 	entry.IsRunning = false
+
 	entry.EndTime = time.Now()
 	if err := app.updateEntry(entry); err != nil {
 		t.Fatalf("failed to stop entry: %v", err)
@@ -277,6 +286,7 @@ func TestExportKimaiJSONStructure(t *testing.T) {
 
 	// Build Kimai JSON (same logic as the handler)
 	var kimaiEntries []KimaiTimeEntry
+
 	for _, entry := range entries {
 		ke := KimaiTimeEntry{
 			Project:     1,
@@ -289,6 +299,7 @@ func TestExportKimaiJSONStructure(t *testing.T) {
 			ke.Begin = beginTime.Format("2006-01-02T15:04:05")
 			ke.End = endTime.Format("2006-01-02T15:04:05")
 		}
+
 		kimaiEntries = append(kimaiEntries, ke)
 	}
 
@@ -312,12 +323,15 @@ func TestExportKimaiJSONStructure(t *testing.T) {
 	if parsed[0].Begin != "2026-03-02T09:00:00" {
 		t.Errorf("entry 0 Begin = %s, want 2026-03-02T09:00:00", parsed[0].Begin)
 	}
+
 	if parsed[0].End != "2026-03-02T10:30:00" {
 		t.Errorf("entry 0 End = %s, want 2026-03-02T10:30:00", parsed[0].End)
 	}
+
 	if parsed[0].Description != "Monday task" {
 		t.Errorf("entry 0 Description = %s, want 'Monday task'", parsed[0].Description)
 	}
+
 	if !parsed[0].Billable {
 		t.Error("entry 0 should be billable")
 	}
@@ -326,9 +340,11 @@ func TestExportKimaiJSONStructure(t *testing.T) {
 	if parsed[1].Begin != "2026-03-03T14:00:00" {
 		t.Errorf("entry 1 Begin = %s, want 2026-03-03T14:00:00", parsed[1].Begin)
 	}
+
 	if parsed[1].End != "2026-03-03T16:15:00" {
 		t.Errorf("entry 1 End = %s, want 2026-03-03T16:15:00", parsed[1].End)
 	}
+
 	if parsed[1].Billable {
 		t.Error("entry 1 should not be billable")
 	}
@@ -357,6 +373,7 @@ func TestExportRunningEntryHasNoEnd(t *testing.T) {
 	if ke.End != "" {
 		t.Errorf("running entry should have empty End, got %s", ke.End)
 	}
+
 	if ke.Begin != "2026-03-05T10:00:00" {
 		t.Errorf("Begin = %s, want 2026-03-05T10:00:00", ke.Begin)
 	}
@@ -406,6 +423,7 @@ func TestExportCompatibleWithKimaiSchema(t *testing.T) {
 		if _, err := time.Parse("2006-01-02T15:04:05-0700", e.Begin); err != nil {
 			t.Errorf("kimai entry %d: unexpected begin format %q: %v", i, e.Begin, err)
 		}
+
 		if e.End != "" {
 			if _, err := time.Parse("2006-01-02T15:04:05-0700", e.End); err != nil {
 				t.Errorf("kimai entry %d: unexpected end format %q: %v", i, e.End, err)
@@ -445,7 +463,7 @@ func TestExportCompatibleWithKimaiSchema(t *testing.T) {
 	}
 
 	// Verify required fields for POST /api/timesheets are present
-	var postMap map[string]interface{}
+	var postMap map[string]any
 	if err := json.Unmarshal(postJSON, &postMap); err != nil {
 		t.Fatalf("failed to unmarshal our export: %v", err)
 	}
@@ -461,6 +479,7 @@ func TestExportCompatibleWithKimaiSchema(t *testing.T) {
 	if _, err := time.Parse("2006-01-02T15:04:05", kimaiPost.Begin); err != nil {
 		t.Errorf("our Begin format invalid: %v", err)
 	}
+
 	if _, err := time.Parse("2006-01-02T15:04:05", kimaiPost.End); err != nil {
 		t.Errorf("our End format invalid: %v", err)
 	}
@@ -468,9 +487,11 @@ func TestExportCompatibleWithKimaiSchema(t *testing.T) {
 	// Verify our exported times match the Kimai reference entry (stripping timezone)
 	kimaiBeginLocal := kimaiEntries[0].Begin[:19] // "2026-03-10T10:00:00+0100" → "2026-03-10T10:00:00"
 	kimaiEndLocal := kimaiEntries[0].End[:19]
+
 	if kimaiPost.Begin != kimaiBeginLocal {
 		t.Errorf("Begin mismatch: ours=%s, kimai=%s", kimaiPost.Begin, kimaiBeginLocal)
 	}
+
 	if kimaiPost.End != kimaiEndLocal {
 		t.Errorf("End mismatch: ours=%s, kimai=%s", kimaiPost.End, kimaiEndLocal)
 	}
@@ -489,7 +510,7 @@ func TestDateExportHTTPHandler(t *testing.T) {
 	insertTestEntry(t, app.db, 1, "Handler test", "2026-03-02", start, end, false, true)
 
 	// Create request with user in context
-	req := httptest.NewRequest("GET", "/2026-03-02.json", nil)
+	req := httptest.NewRequest(http.MethodGet, "/2026-03-02.json", nil)
 	req = mux.SetURLVars(req, map[string]string{"date": "2026-03-02"})
 
 	// Inject user into context (same as AuthMiddleware does)
@@ -509,13 +530,16 @@ func TestDateExportHTTPHandler(t *testing.T) {
 	if ct := rr.Header().Get("Content-Type"); ct != "application/json" {
 		t.Errorf("Content-Type = %s, want application/json", ct)
 	}
+
 	if cd := rr.Header().Get("Content-Disposition"); cd == "" {
 		t.Error("missing Content-Disposition header")
 	}
 
 	// Parse response JSON
 	var entries []KimaiTimeEntry
-	if err := json.Unmarshal(rr.Body.Bytes(), &entries); err != nil {
+
+	err := json.Unmarshal(rr.Body.Bytes(), &entries)
+	if err != nil {
 		t.Fatalf("failed to parse response JSON: %v", err)
 	}
 
@@ -526,6 +550,7 @@ func TestDateExportHTTPHandler(t *testing.T) {
 	if entries[0].Begin != "2026-03-02T09:00:00" {
 		t.Errorf("Begin = %s, want 2026-03-02T09:00:00", entries[0].Begin)
 	}
+
 	if entries[0].End != "2026-03-02T11:00:00" {
 		t.Errorf("End = %s, want 2026-03-02T11:00:00", entries[0].End)
 	}

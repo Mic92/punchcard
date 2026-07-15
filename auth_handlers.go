@@ -9,12 +9,13 @@ import (
 	"time"
 )
 
-// handleLogin initiates the OIDC login flow
+// handleLogin initiates the OIDC login flow.
 func (a *App) handleLogin(w http.ResponseWriter, r *http.Request) {
 	state, err := a.auth.GenerateState()
 	if err != nil {
 		log.Printf("Error generating state: %v", err)
 		http.Error(w, "Internal server error", http.StatusInternalServerError)
+
 		return
 	}
 
@@ -45,13 +46,14 @@ func (a *App) handleLogin(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, authURL, http.StatusFound)
 }
 
-// handleCallback handles the OIDC callback
+// handleCallback handles the OIDC callback.
 func (a *App) handleCallback(w http.ResponseWriter, r *http.Request) {
 	// Verify state parameter
 	stateCookie, err := r.Cookie("oauth_state")
 	if err != nil {
 		log.Printf("No state cookie found: %v", err)
 		http.Error(w, "Invalid state", http.StatusBadRequest)
+
 		return
 	}
 
@@ -59,6 +61,7 @@ func (a *App) handleCallback(w http.ResponseWriter, r *http.Request) {
 	if state == "" || state != stateCookie.Value {
 		log.Printf("State mismatch: expected %s, got %s", stateCookie.Value, state)
 		http.Error(w, "Invalid state parameter", http.StatusBadRequest)
+
 		return
 	}
 
@@ -76,8 +79,10 @@ func (a *App) handleCallback(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		log.Printf("No PKCE verifier cookie found: %v", err)
 		http.Error(w, "Invalid PKCE verifier", http.StatusBadRequest)
+
 		return
 	}
+
 	verifier := verifierCookie.Value
 	http.SetCookie(w, &http.Cookie{
 		Name:     "oauth_verifier",
@@ -91,6 +96,7 @@ func (a *App) handleCallback(w http.ResponseWriter, r *http.Request) {
 	if errMsg := r.URL.Query().Get("error"); errMsg != "" {
 		log.Printf("OIDC error: %s - %s", errMsg, r.URL.Query().Get("error_description"))
 		http.Error(w, "Authentication failed", http.StatusBadRequest)
+
 		return
 	}
 
@@ -99,6 +105,7 @@ func (a *App) handleCallback(w http.ResponseWriter, r *http.Request) {
 	if code == "" {
 		log.Printf("No authorization code received")
 		http.Error(w, "No authorization code received", http.StatusBadRequest)
+
 		return
 	}
 
@@ -107,6 +114,7 @@ func (a *App) handleCallback(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		log.Printf("Error exchanging code: %v", err)
 		http.Error(w, "Authentication failed", http.StatusInternalServerError)
+
 		return
 	}
 
@@ -115,6 +123,7 @@ func (a *App) handleCallback(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		log.Printf("Error creating session: %v", err)
 		http.Error(w, "Failed to create session", http.StatusInternalServerError)
+
 		return
 	}
 
@@ -131,6 +140,7 @@ func (a *App) handleCallback(w http.ResponseWriter, r *http.Request) {
 
 	// Redirect to original URL or home
 	returnURL := "/"
+
 	if returnCookie, err := r.Cookie("return_url"); err == nil {
 		// Only allow local paths to prevent open redirects
 		if decodedURL, err := url.QueryUnescape(returnCookie.Value); err == nil &&
@@ -151,12 +161,13 @@ func (a *App) handleCallback(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, returnURL, http.StatusFound)
 }
 
-// handleLogout logs out the user
+// handleLogout logs out the user.
 func (a *App) handleLogout(w http.ResponseWriter, r *http.Request) {
 	sessionCookie, err := r.Cookie("session")
 	if err == nil {
 		// Delete session from database
-		if err := a.auth.DeleteSession(sessionCookie.Value); err != nil {
+		err := a.auth.DeleteSession(sessionCookie.Value)
+		if err != nil {
 			log.Printf("Error deleting session: %v", err)
 		}
 	}
@@ -174,13 +185,14 @@ func (a *App) handleLogout(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, "/login", http.StatusFound)
 }
 
-// handleLoginPage serves the login page
+// handleLoginPage serves the login page.
 func (a *App) handleLoginPage(w http.ResponseWriter, r *http.Request) {
 	// Check if user is already logged in
 	if sessionCookie, err := r.Cookie("session"); err == nil {
 		if user, err := a.auth.GetUserFromSession(sessionCookie.Value); err == nil && user != nil {
 			// User is already logged in, redirect to home
 			http.Redirect(w, r, "/", http.StatusFound)
+
 			return
 		}
 	}
@@ -192,18 +204,21 @@ func (a *App) handleLoginPage(w http.ResponseWriter, r *http.Request) {
 		Title: "Login - Punchcard",
 	}
 
-	if err := a.templates.ExecuteTemplate(w, "login.html", tmplData); err != nil {
+	err := a.templates.ExecuteTemplate(w, "login.html", tmplData)
+	if err != nil {
 		log.Printf("Error rendering login template: %v", err)
 		http.Error(w, "Internal server error", http.StatusInternalServerError)
+
 		return
 	}
 }
 
-// handleUserProfile shows user profile information
+// handleUserProfile shows user profile information.
 func (a *App) handleUserProfile(w http.ResponseWriter, r *http.Request) {
 	user := GetUserFromContext(r)
 	if user == nil {
 		http.Error(w, "User not found", http.StatusUnauthorized)
+
 		return
 	}
 
@@ -211,6 +226,7 @@ func (a *App) handleUserProfile(w http.ResponseWriter, r *http.Request) {
 	stats, err := a.getUserStats(user.ID)
 	if err != nil {
 		log.Printf("Error getting user stats: %v", err)
+
 		stats = &UserStats{}
 	}
 
@@ -227,19 +243,20 @@ func (a *App) handleUserProfile(w http.ResponseWriter, r *http.Request) {
 	if err := a.templates.ExecuteTemplate(w, "profile.html", tmplData); err != nil {
 		log.Printf("Error rendering profile template: %v", err)
 		http.Error(w, "Internal server error", http.StatusInternalServerError)
+
 		return
 	}
 }
 
-// UserStats holds user statistics
+// UserStats holds user statistics.
 type UserStats struct {
-	TotalEntries      int     `json:"total_entries"`
-	TotalHoursThisWeek float64 `json:"total_hours_this_week"`
+	TotalEntries        int     `json:"total_entries"`
+	TotalHoursThisWeek  float64 `json:"total_hours_this_week"`
 	TotalHoursThisMonth float64 `json:"total_hours_this_month"`
-	TotalHoursAllTime  float64 `json:"total_hours_all_time"`
+	TotalHoursAllTime   float64 `json:"total_hours_all_time"`
 }
 
-// getUserStats calculates statistics for a user
+// getUserStats calculates statistics for a user.
 func (a *App) getUserStats(userID int) (*UserStats, error) {
 	var stats UserStats
 
@@ -254,26 +271,31 @@ func (a *App) getUserStats(userID int) (*UserStats, error) {
 	// Total hours this week (only billable).
 	// Week starts on Monday, matching getWeekStats.
 	now := todayStart()
+
 	weekday := int(now.Weekday())
 	if weekday == 0 { // Sunday
 		weekday = 7
 	}
+
 	weekStart := now.AddDate(0, 0, -(weekday - 1))
 	weekEnd := weekStart.AddDate(0, 0, 7)
-	
+
 	rows, err := a.db.Query(`
 		SELECT start_time, end_time, is_running, billable
 		FROM time_entries 
 		WHERE user_id = ? AND date >= ? AND date < ?
 	`, userID, weekStart.Format("2006-01-02"), weekEnd.Format("2006-01-02"))
-	
 	if err == nil {
 		defer rows.Close()
+
 		for rows.Next() {
-			var startTime, endTime sql.NullInt64
-			var isRunning, billable bool
-			
-			if err := rows.Scan(&startTime, &endTime, &isRunning, &billable); err == nil {
+			var (
+				startTime, endTime  sql.NullInt64
+				isRunning, billable bool
+			)
+
+			err := rows.Scan(&startTime, &endTime, &isRunning, &billable)
+			if err == nil {
 				if billable { // Only count billable hours
 					entry := TimeEntry{
 						IsRunning: isRunning,
@@ -282,10 +304,11 @@ func (a *App) getUserStats(userID int) (*UserStats, error) {
 					if startTime.Valid {
 						entry.StartTime = time.Unix(startTime.Int64, 0)
 					}
+
 					if endTime.Valid {
 						entry.EndTime = time.Unix(endTime.Int64, 0)
 					}
-					
+
 					stats.TotalHoursThisWeek += entry.Duration().Hours()
 				}
 			}
@@ -295,20 +318,23 @@ func (a *App) getUserStats(userID int) (*UserStats, error) {
 	// Total hours this month (only billable)
 	monthStart := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, now.Location())
 	monthEnd := monthStart.AddDate(0, 1, 0)
-	
+
 	rows, err = a.db.Query(`
 		SELECT start_time, end_time, is_running, billable
 		FROM time_entries 
 		WHERE user_id = ? AND date >= ? AND date < ?
 	`, userID, monthStart.Format("2006-01-02"), monthEnd.Format("2006-01-02"))
-	
 	if err == nil {
 		defer rows.Close()
+
 		for rows.Next() {
-			var startTime, endTime sql.NullInt64
-			var isRunning, billable bool
-			
-			if err := rows.Scan(&startTime, &endTime, &isRunning, &billable); err == nil {
+			var (
+				startTime, endTime  sql.NullInt64
+				isRunning, billable bool
+			)
+
+			err := rows.Scan(&startTime, &endTime, &isRunning, &billable)
+			if err == nil {
 				if billable { // Only count billable hours
 					entry := TimeEntry{
 						IsRunning: isRunning,
@@ -317,10 +343,11 @@ func (a *App) getUserStats(userID int) (*UserStats, error) {
 					if startTime.Valid {
 						entry.StartTime = time.Unix(startTime.Int64, 0)
 					}
+
 					if endTime.Valid {
 						entry.EndTime = time.Unix(endTime.Int64, 0)
 					}
-					
+
 					stats.TotalHoursThisMonth += entry.Duration().Hours()
 				}
 			}
@@ -333,14 +360,17 @@ func (a *App) getUserStats(userID int) (*UserStats, error) {
 		FROM time_entries 
 		WHERE user_id = ?
 	`, userID)
-	
 	if err == nil {
 		defer rows.Close()
+
 		for rows.Next() {
-			var startTime, endTime sql.NullInt64
-			var isRunning, billable bool
-			
-			if err := rows.Scan(&startTime, &endTime, &isRunning, &billable); err == nil {
+			var (
+				startTime, endTime  sql.NullInt64
+				isRunning, billable bool
+			)
+
+			err := rows.Scan(&startTime, &endTime, &isRunning, &billable)
+			if err == nil {
 				if billable { // Only count billable hours
 					entry := TimeEntry{
 						IsRunning: isRunning,
@@ -349,10 +379,11 @@ func (a *App) getUserStats(userID int) (*UserStats, error) {
 					if startTime.Valid {
 						entry.StartTime = time.Unix(startTime.Int64, 0)
 					}
+
 					if endTime.Valid {
 						entry.EndTime = time.Unix(endTime.Int64, 0)
 					}
-					
+
 					stats.TotalHoursAllTime += entry.Duration().Hours()
 				}
 			}

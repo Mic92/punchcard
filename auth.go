@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -15,12 +16,12 @@ import (
 	"golang.org/x/oauth2"
 )
 
-// contextKey is a private type for context values to avoid collisions
+// contextKey is a private type for context values to avoid collisions.
 type contextKey string
 
 const userContextKey contextKey = "user"
 
-// User represents a user in the system
+// User represents a user in the system.
 type User struct {
 	ID          int       `json:"id"`
 	OIDCSubject string    `json:"oidc_subject"` // The "sub" claim from OIDC token
@@ -30,7 +31,7 @@ type User struct {
 	LastLoginAt time.Time `json:"last_login_at"`
 }
 
-// Session represents a user session
+// Session represents a user session.
 type Session struct {
 	ID        string    `json:"id"`
 	UserID    int       `json:"user_id"`
@@ -38,7 +39,7 @@ type Session struct {
 	CreatedAt time.Time `json:"created_at"`
 }
 
-// OIDCConfig holds OIDC configuration
+// OIDCConfig holds OIDC configuration.
 type OIDCConfig struct {
 	IssuerURL    string
 	ClientID     string
@@ -46,7 +47,7 @@ type OIDCConfig struct {
 	RedirectURL  string
 }
 
-// AuthService handles authentication operations
+// AuthService handles authentication operations.
 type AuthService struct {
 	db       *sql.DB
 	config   OIDCConfig
@@ -54,10 +55,10 @@ type AuthService struct {
 	oauth2   oauth2.Config
 }
 
-// NewAuthService creates a new authentication service
+// NewAuthService creates a new authentication service.
 func NewAuthService(db *sql.DB, config OIDCConfig) (*AuthService, error) {
 	ctx := context.Background()
-	
+
 	provider, err := oidc.NewProvider(ctx, config.IssuerURL)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create OIDC provider: %w", err)
@@ -79,27 +80,29 @@ func NewAuthService(db *sql.DB, config OIDCConfig) (*AuthService, error) {
 	}, nil
 }
 
-// GenerateState generates a random state string for OIDC
+// GenerateState generates a random state string for OIDC.
 func (a *AuthService) GenerateState() (string, error) {
 	b := make([]byte, 32)
+
 	_, err := rand.Read(b)
 	if err != nil {
 		return "", err
 	}
+
 	return base64.URLEncoding.EncodeToString(b), nil
 }
 
-// GenerateVerifier generates a PKCE code verifier
+// GenerateVerifier generates a PKCE code verifier.
 func (a *AuthService) GenerateVerifier() string {
 	return oauth2.GenerateVerifier()
 }
 
-// GetAuthURL returns the OIDC authorization URL with a PKCE S256 challenge
+// GetAuthURL returns the OIDC authorization URL with a PKCE S256 challenge.
 func (a *AuthService) GetAuthURL(state, verifier string) string {
 	return a.oauth2.AuthCodeURL(state, oauth2.S256ChallengeOption(verifier))
 }
 
-// ExchangeCode exchanges authorization code for tokens and creates/updates user
+// ExchangeCode exchanges authorization code for tokens and creates/updates user.
 func (a *AuthService) ExchangeCode(ctx context.Context, code, codeVerifier string) (*User, error) {
 	token, err := a.oauth2.Exchange(ctx, code, oauth2.VerifierOption(codeVerifier))
 	if err != nil {
@@ -108,10 +111,11 @@ func (a *AuthService) ExchangeCode(ctx context.Context, code, codeVerifier strin
 
 	rawIDToken, ok := token.Extra("id_token").(string)
 	if !ok {
-		return nil, fmt.Errorf("no id_token in token response")
+		return nil, errors.New("no id_token in token response")
 	}
 
 	verifier := a.provider.Verifier(&oidc.Config{ClientID: a.config.ClientID})
+
 	idToken, err := verifier.Verify(ctx, rawIDToken)
 	if err != nil {
 		return nil, fmt.Errorf("failed to verify ID token: %w", err)
@@ -119,11 +123,11 @@ func (a *AuthService) ExchangeCode(ctx context.Context, code, codeVerifier strin
 
 	var claims struct {
 		Subject           string `json:"sub"`
-		Email            string `json:"email"`
-		Name             string `json:"name"`
+		Email             string `json:"email"`
+		Name              string `json:"name"`
 		PreferredUsername string `json:"preferred_username"`
 	}
-	
+
 	if err := idToken.Claims(&claims); err != nil {
 		return nil, fmt.Errorf("failed to parse claims: %w", err)
 	}
@@ -143,18 +147,20 @@ func (a *AuthService) ExchangeCode(ctx context.Context, code, codeVerifier strin
 	return user, nil
 }
 
-// createOrUpdateUser creates a new user or updates existing one
+// createOrUpdateUser creates a new user or updates existing one.
 func (a *AuthService) createOrUpdateUser(subject, email, username string) (*User, error) {
 	// Check if user exists
 	var user User
+
 	err := a.db.QueryRow(`
 		SELECT id, oidc_subject, email, name, created_at, last_login_at 
 		FROM users WHERE oidc_subject = ?
 	`, subject).Scan(&user.ID, &user.OIDCSubject, &user.Email, &user.Name, &user.CreatedAt, &user.LastLoginAt)
 
-	if err == sql.ErrNoRows {
+	if errors.Is(err, sql.ErrNoRows) {
 		// Create new user
 		now := time.Now()
+
 		result, err := a.db.Exec(`
 			INSERT INTO users (oidc_subject, email, name, created_at, last_login_at)
 			VALUES (?, ?, ?, ?, ?)
@@ -181,6 +187,7 @@ func (a *AuthService) createOrUpdateUser(subject, email, username string) (*User
 	} else {
 		// Update existing user's last login
 		now := time.Now()
+
 		_, err = a.db.Exec(`
 			UPDATE users SET email = ?, name = ?, last_login_at = ?
 			WHERE id = ?
@@ -188,6 +195,7 @@ func (a *AuthService) createOrUpdateUser(subject, email, username string) (*User
 		if err != nil {
 			return nil, err
 		}
+
 		user.Email = email
 		user.Name = username
 		user.LastLoginAt = now
@@ -196,7 +204,7 @@ func (a *AuthService) createOrUpdateUser(subject, email, username string) (*User
 	return &user, nil
 }
 
-// CreateSession creates a new session for the user
+// CreateSession creates a new session for the user.
 func (a *AuthService) CreateSession(userID int) (*Session, error) {
 	sessionID, err := a.GenerateState() // Reuse the state generation function
 	if err != nil {
@@ -222,11 +230,13 @@ func (a *AuthService) CreateSession(userID int) (*Session, error) {
 	}, nil
 }
 
-// GetUserFromSession retrieves user by session ID
+// GetUserFromSession retrieves user by session ID.
 func (a *AuthService) GetUserFromSession(sessionID string) (*User, error) {
-	var user User
-	var session Session
-	
+	var (
+		user    User
+		session Session
+	)
+
 	err := a.db.QueryRow(`
 		SELECT s.id, s.user_id, s.expires_at, s.created_at,
 		       u.id, u.oidc_subject, u.email, u.name, u.created_at, u.last_login_at
@@ -237,7 +247,6 @@ func (a *AuthService) GetUserFromSession(sessionID string) (*User, error) {
 		&session.ID, &session.UserID, &session.ExpiresAt, &session.CreatedAt,
 		&user.ID, &user.OIDCSubject, &user.Email, &user.Name, &user.CreatedAt, &user.LastLoginAt,
 	)
-
 	if err != nil {
 		return nil, err
 	}
@@ -245,38 +254,43 @@ func (a *AuthService) GetUserFromSession(sessionID string) (*User, error) {
 	return &user, nil
 }
 
-// DeleteSession deletes a session (logout)
+// DeleteSession deletes a session (logout).
 func (a *AuthService) DeleteSession(sessionID string) error {
 	_, err := a.db.Exec("DELETE FROM sessions WHERE id = ?", sessionID)
+
 	return err
 }
 
-// CleanupExpiredSessions removes expired sessions
+// CleanupExpiredSessions removes expired sessions.
 func (a *AuthService) CleanupExpiredSessions() error {
 	_, err := a.db.Exec("DELETE FROM sessions WHERE expires_at < ?", time.Now())
+
 	return err
 }
 
-// AuthMiddleware provides authentication middleware
+// AuthMiddleware provides authentication middleware.
 func (a *AuthService) AuthMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Skip auth for login/callback routes
-		if strings.HasPrefix(r.URL.Path, "/login") || 
-		   strings.HasPrefix(r.URL.Path, "/callback") ||
-		   strings.HasPrefix(r.URL.Path, "/static/") {
+		if strings.HasPrefix(r.URL.Path, "/login") ||
+			strings.HasPrefix(r.URL.Path, "/callback") ||
+			strings.HasPrefix(r.URL.Path, "/static/") {
 			next.ServeHTTP(w, r)
+
 			return
 		}
 
 		sessionCookie, err := r.Cookie("session")
 		if err != nil {
 			a.redirectToLogin(w, r)
+
 			return
 		}
 
 		user, err := a.GetUserFromSession(sessionCookie.Value)
 		if err != nil {
 			a.redirectToLogin(w, r)
+
 			return
 		}
 
@@ -292,7 +306,7 @@ func (a *AuthService) SecureCookies() bool {
 	return strings.HasPrefix(a.config.RedirectURL, "https://")
 }
 
-// redirectToLogin redirects user to login page
+// redirectToLogin redirects user to login page.
 func (a *AuthService) redirectToLogin(w http.ResponseWriter, r *http.Request) {
 	// Store original URL in session for redirect after login.
 	// Only allow local paths to prevent open redirects.
@@ -308,14 +322,15 @@ func (a *AuthService) redirectToLogin(w http.ResponseWriter, r *http.Request) {
 			MaxAge:   300, // 5 minutes
 		})
 	}
-	
+
 	http.Redirect(w, r, "/login", http.StatusFound)
 }
 
-// GetUserFromContext extracts user from request context
+// GetUserFromContext extracts user from request context.
 func GetUserFromContext(r *http.Request) *User {
 	if user, ok := r.Context().Value(userContextKey).(*User); ok {
 		return user
 	}
+
 	return nil
 }
