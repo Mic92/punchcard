@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"database/sql"
 	"log"
 	"net/http"
@@ -9,225 +10,218 @@ import (
 	"time"
 )
 
+// sanitizeLogValue strips newlines from untrusted values before logging to
+// prevent log injection.
+func sanitizeLogValue(value string) string {
+	value = strings.ReplaceAll(value, "\n", "\\n")
+
+	return strings.ReplaceAll(value, "\r", "\\r")
+}
+
 // handleLogin initiates the OIDC login flow.
-func (a *App) handleLogin(w http.ResponseWriter, r *http.Request) {
+func (a *App) handleLogin(writer http.ResponseWriter, req *http.Request) {
 	state, err := a.auth.GenerateState()
 	if err != nil {
 		log.Printf("Error generating state: %v", err)
-		http.Error(w, "Internal server error", http.StatusInternalServerError)
+		http.Error(writer, "Internal server error", http.StatusInternalServerError)
 
 		return
 	}
 
-	// Store state in session cookie for verification
-	http.SetCookie(w, &http.Cookie{
-		Name:     "oauth_state",
-		Value:    state,
-		Path:     "/",
-		HttpOnly: true,
-		Secure:   a.auth.SecureCookies(),
-		SameSite: http.SameSiteLaxMode,
-		MaxAge:   300, // 5 minutes
-	})
+	http.SetCookie(writer, a.flowCookie("oauth_state", state, oauthCookieMaxAge))
 
-	// PKCE: generate code verifier and store in cookie for the callback
+	// PKCE verifier is needed again in the callback, so keep it in a cookie
 	verifier := a.auth.GenerateVerifier()
-	http.SetCookie(w, &http.Cookie{
-		Name:     "oauth_verifier",
-		Value:    verifier,
-		Path:     "/",
-		HttpOnly: true,
-		Secure:   a.auth.SecureCookies(),
-		SameSite: http.SameSiteLaxMode,
-		MaxAge:   300, // 5 minutes
-	})
+	http.SetCookie(writer, a.flowCookie("oauth_verifier", verifier, oauthCookieMaxAge))
 
 	authURL := a.auth.GetAuthURL(state, verifier)
-	http.Redirect(w, r, authURL, http.StatusFound)
+	http.Redirect(writer, req, authURL, http.StatusFound)
+}
+
+// flowCookie builds a short-lived cookie used during the OAuth flow.
+// A negative maxAge clears the cookie.
+func (a *App) flowCookie(name, value string, maxAge int) *http.Cookie {
+	//nolint:gosec // G124: Secure is set from the redirect URL scheme; forcing it would break plain-HTTP setups.
+	return &http.Cookie{
+		Name:        name,
+		Value:       value,
+		Quoted:      false,
+		Path:        "/",
+		Domain:      "",
+		Expires:     time.Time{},
+		RawExpires:  "",
+		MaxAge:      maxAge,
+		Secure:      a.auth.SecureCookies(),
+		HttpOnly:    true,
+		SameSite:    http.SameSiteLaxMode,
+		Partitioned: false,
+		Raw:         "",
+		Unparsed:    nil,
+	}
+}
+
+// verifyCallbackState checks the state parameter against the state cookie and
+// clears the cookie. It reports whether the callback may proceed.
+func (a *App) verifyCallbackState(writer http.ResponseWriter, req *http.Request) bool {
+	stateCookie, err := req.Cookie("oauth_state")
+	if err != nil {
+		log.Printf("No state cookie found: %v", err)
+		http.Error(writer, "Invalid state", http.StatusBadRequest)
+
+		return false
+	}
+
+	state := req.URL.Query().Get("state")
+	if state == "" || state != stateCookie.Value {
+		//nolint:gosec // G706: the untrusted value is passed through sanitizeLogValue.
+		log.Printf("State mismatch: expected %s, got %s", stateCookie.Value, sanitizeLogValue(state))
+		http.Error(writer, "Invalid state parameter", http.StatusBadRequest)
+
+		return false
+	}
+
+	http.SetCookie(writer, a.flowCookie("oauth_state", "", -1))
+
+	return true
+}
+
+// popPKCEVerifier reads the PKCE verifier cookie and clears it.
+func (a *App) popPKCEVerifier(writer http.ResponseWriter, req *http.Request) (string, bool) {
+	verifierCookie, err := req.Cookie("oauth_verifier")
+	if err != nil {
+		log.Printf("No PKCE verifier cookie found: %v", err)
+		http.Error(writer, "Invalid PKCE verifier", http.StatusBadRequest)
+
+		return "", false
+	}
+
+	http.SetCookie(writer, a.flowCookie("oauth_verifier", "", -1))
+
+	return verifierCookie.Value, true
+}
+
+// callbackReturnURL determines where to send the user after login and clears
+// the return_url cookie. Only local paths are accepted to prevent open
+// redirects.
+func (a *App) callbackReturnURL(writer http.ResponseWriter, req *http.Request) string {
+	returnCookie, err := req.Cookie("return_url")
+	if err != nil {
+		return "/"
+	}
+
+	http.SetCookie(writer, a.flowCookie("return_url", "", -1))
+
+	decodedURL, err := url.QueryUnescape(returnCookie.Value)
+	if err != nil || !strings.HasPrefix(decodedURL, "/") || strings.HasPrefix(decodedURL, "//") {
+		return "/"
+	}
+
+	return decodedURL
 }
 
 // handleCallback handles the OIDC callback.
-func (a *App) handleCallback(w http.ResponseWriter, r *http.Request) {
-	// Verify state parameter
-	stateCookie, err := r.Cookie("oauth_state")
-	if err != nil {
-		log.Printf("No state cookie found: %v", err)
-		http.Error(w, "Invalid state", http.StatusBadRequest)
+func (a *App) handleCallback(writer http.ResponseWriter, req *http.Request) {
+	if !a.verifyCallbackState(writer, req) {
+		return
+	}
+
+	verifier, ok := a.popPKCEVerifier(writer, req)
+	if !ok {
+		return
+	}
+
+	if errMsg := req.URL.Query().Get("error"); errMsg != "" {
+		//nolint:gosec // G706: the untrusted values are passed through sanitizeLogValue.
+		log.Printf("OIDC error: %s - %s",
+			sanitizeLogValue(errMsg), sanitizeLogValue(req.URL.Query().Get("error_description")))
+		http.Error(writer, "Authentication failed", http.StatusBadRequest)
 
 		return
 	}
 
-	state := r.URL.Query().Get("state")
-	if state == "" || state != stateCookie.Value {
-		log.Printf("State mismatch: expected %s, got %s", stateCookie.Value, state)
-		http.Error(w, "Invalid state parameter", http.StatusBadRequest)
-
-		return
-	}
-
-	// Clear state cookie
-	http.SetCookie(w, &http.Cookie{
-		Name:     "oauth_state",
-		Value:    "",
-		Path:     "/",
-		HttpOnly: true,
-		MaxAge:   -1,
-	})
-
-	// Retrieve PKCE verifier from cookie and clear it
-	verifierCookie, err := r.Cookie("oauth_verifier")
-	if err != nil {
-		log.Printf("No PKCE verifier cookie found: %v", err)
-		http.Error(w, "Invalid PKCE verifier", http.StatusBadRequest)
-
-		return
-	}
-
-	verifier := verifierCookie.Value
-	http.SetCookie(w, &http.Cookie{
-		Name:     "oauth_verifier",
-		Value:    "",
-		Path:     "/",
-		HttpOnly: true,
-		MaxAge:   -1,
-	})
-
-	// Check for error in callback
-	if errMsg := r.URL.Query().Get("error"); errMsg != "" {
-		log.Printf("OIDC error: %s - %s", errMsg, r.URL.Query().Get("error_description"))
-		http.Error(w, "Authentication failed", http.StatusBadRequest)
-
-		return
-	}
-
-	// Get authorization code
-	code := r.URL.Query().Get("code")
+	code := req.URL.Query().Get("code")
 	if code == "" {
 		log.Printf("No authorization code received")
-		http.Error(w, "No authorization code received", http.StatusBadRequest)
+		http.Error(writer, "No authorization code received", http.StatusBadRequest)
 
 		return
 	}
 
-	// Exchange code for tokens and get/create user
-	user, err := a.auth.ExchangeCode(r.Context(), code, verifier)
+	user, err := a.auth.ExchangeCode(req.Context(), code, verifier)
 	if err != nil {
 		log.Printf("Error exchanging code: %v", err)
-		http.Error(w, "Authentication failed", http.StatusInternalServerError)
+		http.Error(writer, "Authentication failed", http.StatusInternalServerError)
 
 		return
 	}
 
-	// Create session
-	session, err := a.auth.CreateSession(user.ID)
+	session, err := a.auth.CreateSession(req.Context(), user.ID)
 	if err != nil {
 		log.Printf("Error creating session: %v", err)
-		http.Error(w, "Failed to create session", http.StatusInternalServerError)
+		http.Error(writer, "Failed to create session", http.StatusInternalServerError)
 
 		return
 	}
 
-	// Set session cookie
-	http.SetCookie(w, &http.Cookie{
-		Name:     "session",
-		Value:    session.ID,
-		Path:     "/",
-		HttpOnly: true,
-		Secure:   a.auth.SecureCookies(),
-		SameSite: http.SameSiteLaxMode,
-		MaxAge:   int(session.ExpiresAt.Sub(session.CreatedAt).Seconds()),
-	})
+	http.SetCookie(writer,
+		a.flowCookie("session", session.ID, int(session.ExpiresAt.Sub(session.CreatedAt).Seconds())))
 
-	// Redirect to original URL or home
-	returnURL := "/"
+	returnURL := a.callbackReturnURL(writer, req)
 
-	if returnCookie, err := r.Cookie("return_url"); err == nil {
-		// Only allow local paths to prevent open redirects
-		if decodedURL, err := url.QueryUnescape(returnCookie.Value); err == nil &&
-			strings.HasPrefix(decodedURL, "/") && !strings.HasPrefix(decodedURL, "//") {
-			returnURL = decodedURL
-		}
-		// Clear return URL cookie
-		http.SetCookie(w, &http.Cookie{
-			Name:     "return_url",
-			Value:    "",
-			Path:     "/",
-			HttpOnly: true,
-			MaxAge:   -1,
-		})
-	}
-
-	log.Printf("User %s (%s) logged in successfully", user.Name, user.Email)
-	http.Redirect(w, r, returnURL, http.StatusFound)
+	log.Printf("User %s (%s) logged in successfully", sanitizeLogValue(user.Name), sanitizeLogValue(user.Email))
+	//nolint:gosec // G710: callbackReturnURL only returns validated local paths.
+	http.Redirect(writer, req, returnURL, http.StatusFound)
 }
 
 // handleLogout logs out the user.
-func (a *App) handleLogout(w http.ResponseWriter, r *http.Request) {
-	sessionCookie, err := r.Cookie("session")
+func (a *App) handleLogout(writer http.ResponseWriter, req *http.Request) {
+	sessionCookie, err := req.Cookie("session")
 	if err == nil {
-		// Delete session from database
-		err := a.auth.DeleteSession(sessionCookie.Value)
+		err := a.auth.DeleteSession(req.Context(), sessionCookie.Value)
 		if err != nil {
 			log.Printf("Error deleting session: %v", err)
 		}
 	}
 
-	// Clear session cookie
-	http.SetCookie(w, &http.Cookie{
-		Name:     "session",
-		Value:    "",
-		Path:     "/",
-		HttpOnly: true,
-		MaxAge:   -1,
-	})
-
-	// Redirect to login page
-	http.Redirect(w, r, "/login", http.StatusFound)
+	http.SetCookie(writer, a.flowCookie("session", "", -1))
+	http.Redirect(writer, req, "/login", http.StatusFound)
 }
 
 // handleLoginPage serves the login page.
-func (a *App) handleLoginPage(w http.ResponseWriter, r *http.Request) {
-	// Check if user is already logged in
-	if sessionCookie, err := r.Cookie("session"); err == nil {
-		if user, err := a.auth.GetUserFromSession(sessionCookie.Value); err == nil && user != nil {
-			// User is already logged in, redirect to home
-			http.Redirect(w, r, "/", http.StatusFound)
+func (a *App) handleLoginPage(writer http.ResponseWriter, req *http.Request) {
+	// Already logged in? Go straight to the app.
+	sessionCookie, err := req.Cookie("session")
+	if err == nil {
+		user, err := a.auth.GetUserFromSession(req.Context(), sessionCookie.Value)
+		if err == nil && user != nil {
+			http.Redirect(writer, req, "/", http.StatusFound)
 
 			return
 		}
 	}
 
-	// Render login page
 	tmplData := struct {
 		Title string
 	}{
 		Title: "Login - Punchcard",
 	}
 
-	err := a.templates.ExecuteTemplate(w, "login.html", tmplData)
+	err = a.templates.ExecuteTemplate(writer, "login.html", tmplData)
 	if err != nil {
 		log.Printf("Error rendering login template: %v", err)
-		http.Error(w, "Internal server error", http.StatusInternalServerError)
+		http.Error(writer, "Internal server error", http.StatusInternalServerError)
 
 		return
 	}
 }
 
 // handleUserProfile shows user profile information.
-func (a *App) handleUserProfile(w http.ResponseWriter, r *http.Request) {
-	user := GetUserFromContext(r)
+func (a *App) handleUserProfile(writer http.ResponseWriter, req *http.Request) {
+	user := GetUserFromContext(req)
 	if user == nil {
-		http.Error(w, "User not found", http.StatusUnauthorized)
+		http.Error(writer, "User not found", http.StatusUnauthorized)
 
 		return
-	}
-
-	// Get user statistics
-	stats, err := a.getUserStats(user.ID)
-	if err != nil {
-		log.Printf("Error getting user stats: %v", err)
-
-		stats = &UserStats{}
 	}
 
 	tmplData := struct {
@@ -237,12 +231,13 @@ func (a *App) handleUserProfile(w http.ResponseWriter, r *http.Request) {
 	}{
 		Title: "Profile - Punchcard",
 		User:  user,
-		Stats: stats,
+		Stats: a.getUserStats(req.Context(), user.ID),
 	}
 
-	if err := a.templates.ExecuteTemplate(w, "profile.html", tmplData); err != nil {
+	err := a.templates.ExecuteTemplate(writer, "profile.html", tmplData)
+	if err != nil {
 		log.Printf("Error rendering profile template: %v", err)
-		http.Error(w, "Internal server error", http.StatusInternalServerError)
+		http.Error(writer, "Internal server error", http.StatusInternalServerError)
 
 		return
 	}
@@ -257,18 +252,21 @@ type UserStats struct {
 }
 
 // getUserStats calculates statistics for a user.
-func (a *App) getUserStats(userID int) (*UserStats, error) {
-	var stats UserStats
+func (a *App) getUserStats(ctx context.Context, userID int) *UserStats {
+	stats := UserStats{
+		TotalEntries:        0,
+		TotalHoursThisWeek:  0,
+		TotalHoursThisMonth: 0,
+		TotalHoursAllTime:   0,
+	}
 
-	// Total entries
-	err := a.db.QueryRow(`
+	err := a.db.QueryRowContext(ctx, `
 		SELECT COUNT(*) FROM time_entries WHERE user_id = ?
 	`, userID).Scan(&stats.TotalEntries)
 	if err != nil {
 		log.Printf("Error getting total entries: %v", err)
 	}
 
-	// Total hours this week (only billable).
 	// Week starts on Monday, matching getWeekStats.
 	now := todayStart()
 
@@ -278,117 +276,94 @@ func (a *App) getUserStats(userID int) (*UserStats, error) {
 	}
 
 	weekStart := now.AddDate(0, 0, -(weekday - 1))
-	weekEnd := weekStart.AddDate(0, 0, 7)
-
-	rows, err := a.db.Query(`
-		SELECT start_time, end_time, is_running, billable
-		FROM time_entries 
-		WHERE user_id = ? AND date >= ? AND date < ?
-	`, userID, weekStart.Format("2006-01-02"), weekEnd.Format("2006-01-02"))
-	if err == nil {
-		defer rows.Close()
-
-		for rows.Next() {
-			var (
-				startTime, endTime  sql.NullInt64
-				isRunning, billable bool
-			)
-
-			err := rows.Scan(&startTime, &endTime, &isRunning, &billable)
-			if err == nil {
-				if billable { // Only count billable hours
-					entry := TimeEntry{
-						IsRunning: isRunning,
-						Billable:  billable,
-					}
-					if startTime.Valid {
-						entry.StartTime = time.Unix(startTime.Int64, 0)
-					}
-
-					if endTime.Valid {
-						entry.EndTime = time.Unix(endTime.Int64, 0)
-					}
-
-					stats.TotalHoursThisWeek += entry.Duration().Hours()
-				}
-			}
-		}
-	}
-
-	// Total hours this month (only billable)
+	weekEnd := weekStart.AddDate(0, 0, daysPerWeek)
 	monthStart := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, now.Location())
 	monthEnd := monthStart.AddDate(0, 1, 0)
 
-	rows, err = a.db.Query(`
+	stats.TotalHoursThisWeek = a.sumBillableHours(ctx, userID, &weekStart, &weekEnd)
+	stats.TotalHoursThisMonth = a.sumBillableHours(ctx, userID, &monthStart, &monthEnd)
+	stats.TotalHoursAllTime = a.sumBillableHours(ctx, userID, nil, nil)
+
+	return &stats
+}
+
+// sumBillableHours sums the billable hours of a user's entries. When from and
+// to are non-nil, only entries with a date in [from, to) are counted.
+func (a *App) sumBillableHours(ctx context.Context, userID int, fromDate, toDate *time.Time) float64 {
+	query := `
 		SELECT start_time, end_time, is_running, billable
-		FROM time_entries 
-		WHERE user_id = ? AND date >= ? AND date < ?
-	`, userID, monthStart.Format("2006-01-02"), monthEnd.Format("2006-01-02"))
-	if err == nil {
-		defer rows.Close()
+		FROM time_entries
+		WHERE user_id = ?`
+	args := []any{userID}
 
-		for rows.Next() {
-			var (
-				startTime, endTime  sql.NullInt64
-				isRunning, billable bool
-			)
+	if fromDate != nil && toDate != nil {
+		query += " AND date >= ? AND date < ?"
 
-			err := rows.Scan(&startTime, &endTime, &isRunning, &billable)
-			if err == nil {
-				if billable { // Only count billable hours
-					entry := TimeEntry{
-						IsRunning: isRunning,
-						Billable:  billable,
-					}
-					if startTime.Valid {
-						entry.StartTime = time.Unix(startTime.Int64, 0)
-					}
-
-					if endTime.Valid {
-						entry.EndTime = time.Unix(endTime.Int64, 0)
-					}
-
-					stats.TotalHoursThisMonth += entry.Duration().Hours()
-				}
-			}
-		}
+		args = append(args, fromDate.Format(dateFormat), toDate.Format(dateFormat))
 	}
 
-	// Total hours all time (only billable)
-	rows, err = a.db.Query(`
-		SELECT start_time, end_time, is_running, billable
-		FROM time_entries 
-		WHERE user_id = ?
-	`, userID)
-	if err == nil {
-		defer rows.Close()
+	rows, err := a.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		log.Printf("Error querying billable hours: %v", err)
 
-		for rows.Next() {
-			var (
-				startTime, endTime  sql.NullInt64
-				isRunning, billable bool
-			)
-
-			err := rows.Scan(&startTime, &endTime, &isRunning, &billable)
-			if err == nil {
-				if billable { // Only count billable hours
-					entry := TimeEntry{
-						IsRunning: isRunning,
-						Billable:  billable,
-					}
-					if startTime.Valid {
-						entry.StartTime = time.Unix(startTime.Int64, 0)
-					}
-
-					if endTime.Valid {
-						entry.EndTime = time.Unix(endTime.Int64, 0)
-					}
-
-					stats.TotalHoursAllTime += entry.Duration().Hours()
-				}
-			}
+		return 0
+	}
+	defer func() {
+		closeErr := rows.Close()
+		if closeErr != nil {
+			log.Printf("Error closing rows: %v", closeErr)
 		}
+	}()
+
+	var total float64
+
+	for rows.Next() {
+		total += billableRowHours(rows)
 	}
 
-	return &stats, nil
+	rowsErr := rows.Err()
+	if rowsErr != nil {
+		log.Printf("Error iterating billable hours: %v", rowsErr)
+	}
+
+	return total
+}
+
+// billableRowHours scans one row of billable-hours data and returns its
+// duration in hours; non-billable or unreadable rows count as zero.
+func billableRowHours(rows *sql.Rows) float64 {
+	var (
+		startTime, endTime  sql.NullInt64
+		isRunning, billable bool
+	)
+
+	err := rows.Scan(&startTime, &endTime, &isRunning, &billable)
+	if err != nil {
+		log.Printf("Error scanning entry: %v", err)
+
+		return 0
+	}
+
+	if !billable {
+		return 0
+	}
+
+	entry := TimeEntry{
+		ID:          0,
+		Description: "",
+		Date:        time.Time{},
+		StartTime:   time.Time{},
+		EndTime:     time.Time{},
+		IsRunning:   isRunning,
+		Billable:    billable,
+	}
+	if startTime.Valid {
+		entry.StartTime = time.Unix(startTime.Int64, 0)
+	}
+
+	if endTime.Valid {
+		entry.EndTime = time.Unix(endTime.Int64, 0)
+	}
+
+	return entry.Duration().Hours()
 }

@@ -5,6 +5,14 @@ import (
 	"os"
 )
 
+// Static configuration errors so callers can compare with errors.Is.
+var (
+	errIssuerURLRequired    = errors.New("OIDC_ISSUER_URL is required")
+	errClientIDRequired     = errors.New("OIDC_CLIENT_ID is required")
+	errClientSecretRequired = errors.New("OIDC_CLIENT_SECRET is required")
+	errRedirectURLRequired  = errors.New("OIDC_REDIRECT_URL is required")
+)
+
 // Config holds application configuration.
 type Config struct {
 	Port        string
@@ -30,6 +38,27 @@ func LoadConfig() Config {
 	return config
 }
 
+// ValidateOIDCConfig validates OIDC configuration.
+func (c *Config) ValidateOIDCConfig() error {
+	if c.OIDC.IssuerURL == "" {
+		return errIssuerURLRequired
+	}
+
+	if c.OIDC.ClientID == "" {
+		return errClientIDRequired
+	}
+
+	if c.OIDC.ClientSecret == "" {
+		return errClientSecretRequired
+	}
+
+	if c.OIDC.RedirectURL == "" {
+		return errRedirectURLRequired
+	}
+
+	return nil
+}
+
 // getEnv gets environment variable with fallback.
 func getEnv(key, fallback string) string {
 	if value := os.Getenv(key); value != "" {
@@ -37,25 +66,4 @@ func getEnv(key, fallback string) string {
 	}
 
 	return fallback
-}
-
-// ValidateOIDCConfig validates OIDC configuration.
-func (c *Config) ValidateOIDCConfig() error {
-	if c.OIDC.IssuerURL == "" {
-		return errors.New("OIDC_ISSUER_URL is required")
-	}
-
-	if c.OIDC.ClientID == "" {
-		return errors.New("OIDC_CLIENT_ID is required")
-	}
-
-	if c.OIDC.ClientSecret == "" {
-		return errors.New("OIDC_CLIENT_SECRET is required")
-	}
-
-	if c.OIDC.RedirectURL == "" {
-		return errors.New("OIDC_REDIRECT_URL is required")
-	}
-
-	return nil
 }

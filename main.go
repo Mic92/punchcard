@@ -1,12 +1,16 @@
+// Command punchcard is a small self-hosted time tracking web application
+// with OIDC authentication and Kimai-compatible JSON export.
 package main
 
 import (
+	"context"
 	"database/sql"
 	"embed"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"html/template"
+	"io"
 	"io/fs"
 	"log"
 	"net/http"
@@ -25,6 +29,54 @@ var templateFS embed.FS
 //go:embed static/*
 var staticFS embed.FS
 
+const (
+	daysPerWeek      = 7
+	minutesPerHour   = 60
+	secondsPerMinute = 60
+
+	// Bar chart rendering.
+	maxBarHeight      = 60  // maximum bar height in pixels
+	minBarHeight      = 2   // minimum bar height for visibility
+	minScaleThreshold = 1.0 // hours threshold for proportional scaling
+	pixelsPerHour     = 20  // linear scale used below the threshold
+
+	// smallHoursThreshold is the point below which hours are shown as minutes.
+	smallHoursThreshold = 0.05
+
+	// manualEntryEndHour anchors manually edited durations at 17:00 local time.
+	manualEntryEndHour = 17
+
+	// clockPartCount is the number of fields in the H:MM duration format.
+	clockPartCount = 2
+
+	// maxDurationHours caps manually entered durations.
+	maxDurationHours = 24
+
+	// readHeaderTimeout protects the HTTP server from slowloris attacks.
+	readHeaderTimeout = 10 * time.Second
+
+	// sessionCleanupInterval is how often expired sessions are purged.
+	sessionCleanupInterval = time.Hour
+
+	dateFormat  = "2006-01-02"
+	monthFormat = "2006-01"
+	kimaiFormat = "2006-01-02T15:04:05"
+)
+
+// Static errors for user-facing validation failures.
+var (
+	errEntryNotFound   = errors.New("entry not found or access denied")
+	errUnparsableDate  = errors.New("unable to parse date")
+	errEmptyDuration   = errors.New("empty time")
+	errInvalidClock    = errors.New("invalid format - use H:MM (e.g., 1:30)")
+	errInvalidHours    = errors.New("invalid hours")
+	errInvalidMinutes  = errors.New("invalid minutes")
+	errClockOutOfRange = errors.New("hours must be 0-23, minutes must be 0-59")
+	errInvalidDuration = errors.New("invalid format - use decimal number for hours (e.g., 0.25, 1.5) or H:MM")
+	errDurationTooLong = errors.New("hours must be between 0 and 24")
+)
+
+// TimeEntry is a single tracked task on a given date.
 type TimeEntry struct {
 	ID          int       `json:"id"`
 	Description string    `json:"description"`
@@ -35,6 +87,7 @@ type TimeEntry struct {
 	Billable    bool      `json:"billable"`
 }
 
+// Title returns the first line of the description.
 func (e TimeEntry) Title() string {
 	lines := strings.Split(e.Description, "\n")
 	if len(lines) > 0 {
@@ -44,6 +97,7 @@ func (e TimeEntry) Title() string {
 	return e.Description
 }
 
+// DescriptionLines returns the non-empty description lines after the title.
 func (e TimeEntry) DescriptionLines() []string {
 	lines := strings.Split(e.Description, "\n")
 	if len(lines) <= 1 {
@@ -62,251 +116,77 @@ func (e TimeEntry) DescriptionLines() []string {
 	return result
 }
 
-// Helper functions for date handling.
+// Duration returns the tracked duration; running entries count up to now.
+func (e TimeEntry) Duration() time.Duration {
+	if e.IsRunning {
+		if e.StartTime.IsZero() {
+			return 0
+		}
+
+		return max(time.Since(e.StartTime), 0)
+	}
+
+	if e.EndTime.IsZero() || e.StartTime.IsZero() {
+		return 0
+	}
+
+	return max(e.EndTime.Sub(e.StartTime), 0)
+}
+
+// DurationString formats the duration as HH:MM:SS.
+func (e TimeEntry) DurationString() string {
+	duration := e.Duration()
+	if duration < 0 {
+		return "00:00:00"
+	}
+
+	hours := int(duration.Hours())
+	minutes := int(duration.Minutes()) % minutesPerHour
+	seconds := int(duration.Seconds()) % secondsPerMinute
+
+	return fmt.Sprintf("%02d:%02d:%02d", hours, minutes, seconds)
+}
+
 func todayStart() time.Time {
 	now := time.Now()
 
 	return time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
 }
 
-func (a *App) getTodaysEntries(userID int) []TimeEntry {
-	return a.getEntriesForDate(userID, todayStart())
+func isSameDay(date1, date2 time.Time) bool {
+	y1, m1, d1 := date1.Date()
+	y2, m2, d2 := date2.Date()
+
+	return y1 == y2 && m1 == m2 && d1 == d2
 }
 
-func (a *App) getEntriesForDate(userID int, date time.Time) []TimeEntry {
-	dayStart := time.Date(date.Year(), date.Month(), date.Day(), 0, 0, 0, 0, date.Location())
-	dayEnd := dayStart.AddDate(0, 0, 1)
-
-	query := `
-		SELECT id, description, date, start_time, end_time, is_running, billable 
-		FROM time_entries 
-		WHERE user_id = ? AND date >= ? AND date < ?
-		ORDER BY start_time DESC
-	`
-
-	rows, err := a.db.Query(query, userID, dayStart.Format("2006-01-02"), dayEnd.Format("2006-01-02"))
-	if err != nil {
-		log.Printf("Error querying entries: %v", err)
-
-		return []TimeEntry{}
-	}
-	defer rows.Close()
-
-	var entries []TimeEntry
-
-	for rows.Next() {
-		var (
-			entry                      TimeEntry
-			dateStr                    string
-			startTimeUnix, endTimeUnix sql.NullInt64
-		)
-
-		err := rows.Scan(&entry.ID, &entry.Description, &dateStr, &startTimeUnix, &endTimeUnix, &entry.IsRunning, &entry.Billable)
-		if err != nil {
-			log.Printf("Error scanning entry: %v", err)
-
-			continue
-		}
-
-		// Parse date
-		if entry.Date, err = parseDate(dateStr); err != nil {
-			log.Printf("Error parsing date: %v", err)
-
-			continue
-		}
-
-		if startTimeUnix.Valid {
-			entry.StartTime = time.Unix(startTimeUnix.Int64, 0)
-		}
-
-		if endTimeUnix.Valid {
-			entry.EndTime = time.Unix(endTimeUnix.Int64, 0)
-		}
-
-		entries = append(entries, entry)
+func formatHours(hours float64) string {
+	if hours == 0 {
+		return "0.0h"
 	}
 
-	if err := rows.Err(); err != nil {
-		log.Printf("Error iterating entries: %v", err)
+	if hours < smallHoursThreshold {
+		minutes := int(hours * minutesPerHour)
+		if minutes < 1 {
+			return "<1m"
+		}
+
+		return fmt.Sprintf("%dm", minutes)
 	}
 
-	return entries
+	return fmt.Sprintf("%.1fh", hours)
 }
 
-func (a *App) createEntry(userID int, description string, date time.Time) (TimeEntry, error) {
-	query := `
-		INSERT INTO time_entries (user_id, description, date, start_time, is_running, billable)
-		VALUES (?, ?, ?, ?, ?, ?)
-	`
-
-	now := time.Now()
-
-	result, err := a.db.Exec(query, userID, description, date.Format("2006-01-02"), now.Unix(), true, true) // Default billable = true
-	if err != nil {
-		return TimeEntry{}, err
-	}
-
-	id, err := result.LastInsertId()
-	if err != nil {
-		return TimeEntry{}, err
-	}
-
-	return TimeEntry{
-		ID:          int(id),
-		Description: description,
-		Date:        date,
-		StartTime:   now,
-		EndTime:     time.Time{},
-		IsRunning:   true,
-		Billable:    true,
-	}, nil
-}
-
-func (a *App) updateEntry(entry TimeEntry) error {
-	query := `
-		UPDATE time_entries 
-		SET description = ?, start_time = ?, end_time = ?, is_running = ?, billable = ?
-		WHERE id = ?
-	`
-
-	var startTime, endTime any
-	if !entry.StartTime.IsZero() {
-		startTime = entry.StartTime.Unix()
-	}
-
-	if !entry.EndTime.IsZero() {
-		endTime = entry.EndTime.Unix()
-	}
-
-	_, err := a.db.Exec(query, entry.Description, startTime, endTime, entry.IsRunning, entry.Billable, entry.ID)
-
-	return err
-}
-
-func (a *App) getEntryById(userID, id int) (TimeEntry, error) {
-	query := `
-		SELECT id, description, date, start_time, end_time, is_running, billable 
-		FROM time_entries 
-		WHERE id = ? AND user_id = ?
-	`
-
-	var (
-		entry                      TimeEntry
-		dateStr                    string
-		startTimeUnix, endTimeUnix sql.NullInt64
-	)
-
-	err := a.db.QueryRow(query, id, userID).Scan(&entry.ID, &entry.Description, &dateStr, &startTimeUnix, &endTimeUnix, &entry.IsRunning, &entry.Billable)
-	if err != nil {
-		return TimeEntry{}, err
-	}
-
-	// Parse date
-	if entry.Date, err = parseDate(dateStr); err != nil {
-		return TimeEntry{}, err
-	}
-
-	if startTimeUnix.Valid {
-		entry.StartTime = time.Unix(startTimeUnix.Int64, 0)
-	}
-
-	if endTimeUnix.Valid {
-		entry.EndTime = time.Unix(endTimeUnix.Int64, 0)
-	}
-
-	return entry, nil
-}
-
-func (a *App) deleteEntry(userID, id int) error {
-	query := `DELETE FROM time_entries WHERE id = ? AND user_id = ?`
-
-	result, err := a.db.Exec(query, id, userID)
-	if err != nil {
-		return err
-	}
-
-	rowsAffected, err := result.RowsAffected()
-	if err != nil {
-		return err
-	}
-
-	if rowsAffected == 0 {
-		return errors.New("entry not found or access denied")
-	}
-
-	return nil
-}
-
-func (a *App) stopRunningEntries(userID int) ([]TimeEntry, error) {
-	// Get all running entries for this user across all dates
-	query := `
-		SELECT id, description, date, start_time, end_time, is_running, billable 
-		FROM time_entries 
-		WHERE user_id = ? AND is_running = true
-	`
-
-	rows, err := a.db.Query(query, userID)
-	if err != nil {
-		return nil, err
-	}
-
-	// Collect all running entries first, then close rows before writing
-	var runningEntries []TimeEntry
-
-	for rows.Next() {
-		var (
-			entry                      TimeEntry
-			dateStr                    string
-			startTimeUnix, endTimeUnix sql.NullInt64
-		)
-
-		err := rows.Scan(&entry.ID, &entry.Description, &dateStr, &startTimeUnix, &endTimeUnix, &entry.IsRunning, &entry.Billable)
-		if err != nil {
-			log.Printf("Error scanning entry: %v", err)
-
-			continue
+func parseDate(dateStr string) (time.Time, error) {
+	formats := []string{dateFormat, "2006-01-02T15:04:05Z", time.RFC3339}
+	for _, format := range formats {
+		date, err := time.Parse(format, dateStr)
+		if err == nil {
+			return date, nil
 		}
-
-		// Parse date
-		if entry.Date, err = parseDate(dateStr); err != nil {
-			continue
-		}
-
-		if startTimeUnix.Valid {
-			entry.StartTime = time.Unix(startTimeUnix.Int64, 0)
-		}
-
-		runningEntries = append(runningEntries, entry)
 	}
 
-	if err := rows.Err(); err != nil {
-		rows.Close()
-
-		return nil, err
-	}
-
-	rows.Close()
-
-	// Now update each entry with the rows cursor closed
-	var stoppedEntries []TimeEntry
-
-	now := time.Now()
-
-	for _, entry := range runningEntries {
-		entry.IsRunning = false
-		entry.EndTime = now
-
-		err := a.updateEntry(entry)
-		if err != nil {
-			log.Printf("Error stopping entry: %v", err)
-
-			continue
-		}
-
-		stoppedEntries = append(stoppedEntries, entry)
-	}
-
-	return stoppedEntries, nil
+	return time.Time{}, fmt.Errorf("%w: %s", errUnparsableDate, dateStr)
 }
 
 // combineDateTimeRange takes the entry's date and the original start/end times,
@@ -323,49 +203,379 @@ func combineDateTimeRange(date, start, end time.Time) (time.Time, time.Time) {
 	return begin, begin.Add(duration)
 }
 
-func isSameDay(date1, date2 time.Time) bool {
-	y1, m1, d1 := date1.Date()
-	y2, m2, d2 := date2.Date()
-
-	return y1 == y2 && m1 == m2 && d1 == d2
-}
-
-func formatHours(hours float64) string {
-	if hours == 0 {
-		return "0.0h"
+// parseDuration parses simple time formats into time.Duration
+// Supports: "2" (2 hours), "1:30" (1 hour 30 minutes).
+func parseDuration(timeStr string) (time.Duration, error) {
+	timeStr = strings.TrimSpace(timeStr)
+	if timeStr == "" {
+		return 0, errEmptyDuration
 	}
 
-	if hours < 0.05 {
-		minutes := int(hours * 60)
-		if minutes < 1 {
-			return "<1m"
+	if strings.Contains(timeStr, ":") {
+		return parseClockDuration(timeStr)
+	}
+
+	// Single number = hours (can be decimal)
+	hours, err := strconv.ParseFloat(timeStr, 64)
+	if err != nil {
+		return 0, errInvalidDuration
+	}
+
+	if hours < 0 || hours > maxDurationHours {
+		return 0, errDurationTooLong
+	}
+
+	return time.Duration(hours * float64(time.Hour)), nil
+}
+
+// parseClockDuration parses the H:MM duration format.
+func parseClockDuration(timeStr string) (time.Duration, error) {
+	parts := strings.Split(timeStr, ":")
+	if len(parts) != clockPartCount {
+		return 0, errInvalidClock
+	}
+
+	hours, err := strconv.Atoi(parts[0])
+	if err != nil {
+		return 0, errInvalidHours
+	}
+
+	minutes, err := strconv.Atoi(parts[1])
+	if err != nil {
+		return 0, errInvalidMinutes
+	}
+
+	if minutes >= minutesPerHour || hours < 0 || minutes < 0 || hours >= maxDurationHours {
+		return 0, errClockOutOfRange
+	}
+
+	return time.Duration(hours)*time.Hour + time.Duration(minutes)*time.Minute, nil
+}
+
+// App bundles the database, templates, auth service, and configuration.
+type App struct {
+	db        *sql.DB
+	templates *template.Template
+	auth      *AuthService
+	config    Config
+}
+
+// NewApp loads configuration and wires up the database, templates, and auth.
+func NewApp() *App {
+	config := LoadConfig()
+	tmpl := template.Must(template.New("").Funcs(templateFuncs()).ParseFS(templateFS, "templates/*.html"))
+
+	database, err := initDatabase(context.Background(), config.DatabaseURL)
+	if err != nil {
+		log.Fatal("Failed to initialize database:", err)
+	}
+
+	err = config.ValidateOIDCConfig()
+	if err != nil {
+		log.Fatal("OIDC configuration required:", err)
+	}
+
+	authService, err := NewAuthService(database, config.OIDC)
+	if err != nil {
+		log.Fatal("Failed to initialize auth service:", err)
+	}
+
+	log.Printf("OIDC authentication enabled with issuer: %s", config.OIDC.IssuerURL)
+
+	return &App{
+		db:        database,
+		templates: tmpl,
+		auth:      authService,
+		config:    config,
+	}
+}
+
+func (a *App) getEntriesForDate(ctx context.Context, userID int, date time.Time) []TimeEntry {
+	dayStart := time.Date(date.Year(), date.Month(), date.Day(), 0, 0, 0, 0, date.Location())
+	dayEnd := dayStart.AddDate(0, 0, 1)
+
+	query := `
+		SELECT id, description, date, start_time, end_time, is_running, billable 
+		FROM time_entries 
+		WHERE user_id = ? AND date >= ? AND date < ?
+		ORDER BY start_time DESC
+	`
+
+	return a.queryEntries(ctx, query, userID, dayStart.Format(dateFormat), dayEnd.Format(dateFormat))
+}
+
+func (a *App) getMonthEntries(ctx context.Context, userID int, year int, month time.Month) []TimeEntry {
+	firstDay := time.Date(year, month, 1, 0, 0, 0, 0, time.Now().Location())
+	nextMonth := firstDay.AddDate(0, 1, 0)
+
+	query := `
+		SELECT id, description, date, start_time, end_time, is_running, billable 
+		FROM time_entries 
+		WHERE user_id = ? AND date >= ? AND date < ?
+		ORDER BY start_time ASC
+	`
+
+	return a.queryEntries(ctx, query, userID, firstDay.Format(dateFormat), nextMonth.Format(dateFormat))
+}
+
+// queryEntries runs a query returning time entry rows and scans them,
+// skipping rows that fail to scan.
+func (a *App) queryEntries(ctx context.Context, query string, args ...any) []TimeEntry {
+	rows, err := a.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		log.Printf("Error querying entries: %v", err)
+
+		return []TimeEntry{}
+	}
+	defer func() {
+		closeErr := rows.Close()
+		if closeErr != nil {
+			log.Printf("Error closing rows: %v", closeErr)
+		}
+	}()
+
+	var entries []TimeEntry
+
+	for rows.Next() {
+		entry, err := scanTimeEntry(rows)
+		if err != nil {
+			log.Printf("Error scanning entry: %v", err)
+
+			continue
 		}
 
-		return fmt.Sprintf("%dm", minutes)
+		entries = append(entries, entry)
 	}
 
-	return fmt.Sprintf("%.1fh", hours)
+	rowsErr := rows.Err()
+	if rowsErr != nil {
+		log.Printf("Error iterating entries: %v", rowsErr)
+	}
+
+	return entries
 }
 
-func parseDate(dateStr string) (time.Time, error) {
-	// Try simple date format first
-	if date, err := time.Parse("2006-01-02", dateStr); err == nil {
-		return date, nil
+// scanTimeEntry scans one row of the time_entries table.
+func scanTimeEntry(rows *sql.Rows) (TimeEntry, error) {
+	var (
+		entry                      TimeEntry
+		dateStr                    string
+		startTimeUnix, endTimeUnix sql.NullInt64
+	)
+
+	err := rows.Scan(&entry.ID, &entry.Description, &dateStr,
+		&startTimeUnix, &endTimeUnix, &entry.IsRunning, &entry.Billable)
+	if err != nil {
+		return TimeEntry{}, fmt.Errorf("failed to scan entry: %w", err)
 	}
 
-	// Try ISO format
-	if date, err := time.Parse("2006-01-02T15:04:05Z", dateStr); err == nil {
-		return date, nil
+	entry.Date, err = parseDate(dateStr)
+	if err != nil {
+		return TimeEntry{}, err
 	}
 
-	// Try RFC3339 format
-	if date, err := time.Parse(time.RFC3339, dateStr); err == nil {
-		return date, nil
+	if startTimeUnix.Valid {
+		entry.StartTime = time.Unix(startTimeUnix.Int64, 0)
 	}
 
-	return time.Time{}, fmt.Errorf("unable to parse date: %s", dateStr)
+	if endTimeUnix.Valid {
+		entry.EndTime = time.Unix(endTimeUnix.Int64, 0)
+	}
+
+	return entry, nil
 }
 
+func (a *App) createEntry(ctx context.Context, userID int, description string, date time.Time) (TimeEntry, error) {
+	query := `
+		INSERT INTO time_entries (user_id, description, date, start_time, is_running, billable)
+		VALUES (?, ?, ?, ?, ?, ?)
+	`
+
+	now := time.Now()
+
+	// New entries start running and billable.
+	result, err := a.db.ExecContext(ctx, query, userID, description, date.Format(dateFormat), now.Unix(), true, true)
+	if err != nil {
+		return TimeEntry{}, fmt.Errorf("failed to insert entry: %w", err)
+	}
+
+	newID, err := result.LastInsertId()
+	if err != nil {
+		return TimeEntry{}, fmt.Errorf("failed to get inserted entry ID: %w", err)
+	}
+
+	return TimeEntry{
+		ID:          int(newID),
+		Description: description,
+		Date:        date,
+		StartTime:   now,
+		EndTime:     time.Time{},
+		IsRunning:   true,
+		Billable:    true,
+	}, nil
+}
+
+func (a *App) updateEntry(ctx context.Context, entry TimeEntry) error {
+	query := `
+		UPDATE time_entries 
+		SET description = ?, start_time = ?, end_time = ?, is_running = ?, billable = ?
+		WHERE id = ?
+	`
+
+	var startTime, endTime any
+	if !entry.StartTime.IsZero() {
+		startTime = entry.StartTime.Unix()
+	}
+
+	if !entry.EndTime.IsZero() {
+		endTime = entry.EndTime.Unix()
+	}
+
+	_, err := a.db.ExecContext(ctx, query,
+		entry.Description, startTime, endTime, entry.IsRunning, entry.Billable, entry.ID)
+	if err != nil {
+		return fmt.Errorf("failed to update entry: %w", err)
+	}
+
+	return nil
+}
+
+func (a *App) getEntryByID(ctx context.Context, userID, entryID int) (TimeEntry, error) {
+	query := `
+		SELECT id, description, date, start_time, end_time, is_running, billable 
+		FROM time_entries 
+		WHERE id = ? AND user_id = ?
+	`
+
+	var (
+		entry                      TimeEntry
+		dateStr                    string
+		startTimeUnix, endTimeUnix sql.NullInt64
+	)
+
+	err := a.db.QueryRowContext(ctx, query, entryID, userID).Scan(&entry.ID, &entry.Description, &dateStr,
+		&startTimeUnix, &endTimeUnix, &entry.IsRunning, &entry.Billable)
+	if err != nil {
+		return TimeEntry{}, fmt.Errorf("failed to look up entry: %w", err)
+	}
+
+	entry.Date, err = parseDate(dateStr)
+	if err != nil {
+		return TimeEntry{}, err
+	}
+
+	if startTimeUnix.Valid {
+		entry.StartTime = time.Unix(startTimeUnix.Int64, 0)
+	}
+
+	if endTimeUnix.Valid {
+		entry.EndTime = time.Unix(endTimeUnix.Int64, 0)
+	}
+
+	return entry, nil
+}
+
+func (a *App) deleteEntry(ctx context.Context, userID, entryID int) error {
+	result, err := a.db.ExecContext(ctx, `DELETE FROM time_entries WHERE id = ? AND user_id = ?`, entryID, userID)
+	if err != nil {
+		return fmt.Errorf("failed to delete entry: %w", err)
+	}
+
+	rowsAffected, err := result.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("failed to check deleted rows: %w", err)
+	}
+
+	if rowsAffected == 0 {
+		return errEntryNotFound
+	}
+
+	return nil
+}
+
+func (a *App) stopRunningEntries(ctx context.Context, userID int) []TimeEntry {
+	// Collect all running entries first, then update them with the rows cursor closed.
+	query := `
+		SELECT id, description, date, start_time, end_time, is_running, billable 
+		FROM time_entries 
+		WHERE user_id = ? AND is_running = true
+	`
+	runningEntries := a.queryEntries(ctx, query, userID)
+
+	var stoppedEntries []TimeEntry
+
+	now := time.Now()
+
+	for _, entry := range runningEntries {
+		entry.IsRunning = false
+		entry.EndTime = now
+
+		err := a.updateEntry(ctx, entry)
+		if err != nil {
+			log.Printf("Error stopping entry: %v", err)
+
+			continue
+		}
+
+		stoppedEntries = append(stoppedEntries, entry)
+	}
+
+	return stoppedEntries
+}
+
+func (a *App) hasRunningEntry(ctx context.Context, userID int) (bool, error) {
+	var exists int
+
+	err := a.db.QueryRowContext(ctx,
+		`SELECT 1 FROM time_entries WHERE user_id = ? AND is_running = true LIMIT 1`, userID).Scan(&exists)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+
+	if err != nil {
+		return false, fmt.Errorf("failed to check running entries: %w", err)
+	}
+
+	return true, nil
+}
+
+// toggleEntry starts or stops the given entry. When starting, all other
+// running entries of the user are stopped and returned.
+func (a *App) toggleEntry(ctx context.Context, userID, entryID int) (TimeEntry, []TimeEntry, error) {
+	entry, err := a.getEntryByID(ctx, userID, entryID)
+	if err != nil {
+		return TimeEntry{}, nil, err
+	}
+
+	var stoppedEntries []TimeEntry
+
+	if entry.IsRunning {
+		entry.IsRunning = false
+		entry.EndTime = time.Now()
+	} else {
+		stoppedEntries = a.stopRunningEntries(ctx, userID)
+
+		// Preserve time already accumulated before the entry was stopped by
+		// shifting the start time into the past.
+		var accumulatedTime time.Duration
+		if !entry.StartTime.IsZero() && !entry.EndTime.IsZero() {
+			accumulatedTime = entry.EndTime.Sub(entry.StartTime)
+		}
+
+		entry.IsRunning = true
+		entry.StartTime = time.Now().Add(-accumulatedTime)
+		entry.EndTime = time.Time{}
+	}
+
+	err = a.updateEntry(ctx, entry)
+	if err != nil {
+		return TimeEntry{}, nil, err
+	}
+
+	return entry, stoppedEntries, nil
+}
+
+// DayStats describes one bar of the week chart.
 type DayStats struct {
 	DayName    string
 	Date       time.Time
@@ -376,6 +586,7 @@ type DayStats struct {
 	IsViewDay  bool
 }
 
+// MonthDay describes one cell of the month calendar.
 type MonthDay struct {
 	Date       time.Time
 	DayNumber  int
@@ -387,6 +598,7 @@ type MonthDay struct {
 	HasEntries bool
 }
 
+// MonthStats aggregates a month for the calendar view.
 type MonthStats struct {
 	Year         int
 	Month        time.Month
@@ -398,159 +610,102 @@ type MonthStats struct {
 	NextMonthURL string
 }
 
-func (a *App) getWeekStats(userID int, viewDate time.Time) []DayStats {
+// billableHours sums the durations of billable entries.
+func billableHours(entries []TimeEntry) float64 {
+	var total time.Duration
+
+	for _, entry := range entries {
+		if entry.Billable {
+			total += entry.Duration()
+		}
+	}
+
+	return total.Hours()
+}
+
+// weekTotal sums the hours of a week's day stats.
+func weekTotal(stats []DayStats) float64 {
+	total := 0.0
+	for _, day := range stats {
+		total += day.TotalHours
+	}
+
+	return total
+}
+
+// barHeightFor converts a day's hours into a bar height in pixels.
+func barHeightFor(hours, maxHours float64) int {
+	if hours <= 0 {
+		return 0
+	}
+
+	var height int
+	if maxHours < minScaleThreshold {
+		height = int(hours * pixelsPerHour)
+	} else {
+		height = int(hours / maxHours * maxBarHeight)
+	}
+
+	return min(max(height, minBarHeight), maxBarHeight)
+}
+
+func (a *App) getWeekStats(ctx context.Context, userID int, viewDate time.Time) []DayStats {
 	// Find Monday of the week containing viewDate
 	weekday := int(viewDate.Weekday())
 	if weekday == 0 { // Sunday
-		weekday = 7
+		weekday = daysPerWeek
 	}
 
 	monday := viewDate.AddDate(0, 0, -(weekday - 1))
-
-	var (
-		weekStats []DayStats
-		maxHours  float64
-	)
-
 	today := time.Now()
 
-	// First pass: collect data and find max hours
-	for i := range 7 {
-		day := monday.AddDate(0, 0, i)
-		dayEntries := a.getEntriesForDate(userID, day)
+	weekStats := make([]DayStats, 0, daysPerWeek)
+	maxHours := 0.0
 
-		// Calculate total duration for this day (only billable)
-		var totalDuration time.Duration
-
-		for _, entry := range dayEntries {
-			if entry.Billable {
-				totalDuration += entry.Duration()
-			}
-		}
-
-		totalHours := totalDuration.Hours()
-		if totalHours > maxHours {
-			maxHours = totalHours
-		}
+	for dayIndex := range daysPerWeek {
+		day := monday.AddDate(0, 0, dayIndex)
+		totalHours := billableHours(a.getEntriesForDate(ctx, userID, day))
+		maxHours = max(maxHours, totalHours)
 
 		weekStats = append(weekStats, DayStats{
 			DayName:    day.Format("Mon"),
 			Date:       day,
 			DateShort:  day.Format("02"),
 			TotalHours: totalHours,
+			BarHeight:  0,
 			IsToday:    isSameDay(day, today),
 			IsViewDay:  isSameDay(day, viewDate),
 		})
 	}
 
-	// Second pass: calculate bar heights
-	const maxBarHeight = 60 // Maximum bar height in pixels
-
-	const minBarHeight = 2 // Minimum bar height for visibility
-
-	const minScaleThreshold = 1.0 // Hours threshold for proportional scaling
-
-	for i := range weekStats {
-		if weekStats[i].TotalHours > 0 {
-			var barHeight int
-
-			if maxHours < minScaleThreshold {
-				// For small values, use linear scaling (pixels per hour)
-				// 1 hour = 20 pixels when under threshold
-				barHeight = int(weekStats[i].TotalHours * 20)
-			} else {
-				// Use proportional scaling for larger values
-				proportion := weekStats[i].TotalHours / maxHours
-				barHeight = int(proportion * maxBarHeight)
-			}
-
-			// Apply minimum height for visibility
-			if barHeight < minBarHeight {
-				barHeight = minBarHeight
-			}
-			// Cap at maximum height
-			if barHeight > maxBarHeight {
-				barHeight = maxBarHeight
-			}
-
-			weekStats[i].BarHeight = barHeight
-		} else {
-			weekStats[i].BarHeight = 0
-		}
+	// Bar heights depend on the week's maximum, so compute them in a second pass.
+	for dayIndex := range weekStats {
+		weekStats[dayIndex].BarHeight = barHeightFor(weekStats[dayIndex].TotalHours, maxHours)
 	}
 
 	return weekStats
 }
 
-func (a *App) writeWeekChartUpdate(w http.ResponseWriter, userID int, viewDate time.Time) {
-	weekStats := a.getWeekStats(userID, viewDate)
-
-	fmt.Fprintf(w, `<div hx-swap-oob="innerHTML:.chart-container">`)
-
-	for _, stat := range weekStats {
-		fmt.Fprintf(w, `<div class="day-bar`)
-
-		if stat.IsToday {
-			fmt.Fprintf(w, ` today`)
-		}
-
-		if stat.IsViewDay {
-			fmt.Fprintf(w, ` selected`)
-		}
-
-		fmt.Fprintf(w, `" onclick="window.location.href='%s'" title="%s, %s: %s">`,
-			stat.Date.Format("/2006-01-02"),
-			stat.DayName,
-			stat.Date.Format("2006-01-02"),
-			formatHours(stat.TotalHours))
-		fmt.Fprintf(w, `<div class="hours-label">`)
-
-		if stat.TotalHours > 0.0 {
-			fmt.Fprintf(w, `%s`, formatHours(stat.TotalHours))
-		}
-
-		fmt.Fprintf(w, `</div>`)
-		fmt.Fprintf(w, `<div class="bar" style="height: %dpx;"></div>`, stat.BarHeight)
-		fmt.Fprintf(w, `<div class="day-label">`)
-		fmt.Fprintf(w, `<div class="day-name">%s</div>`, stat.DayName)
-		fmt.Fprintf(w, `<div class="day-date">%s</div>`, stat.DateShort)
-		fmt.Fprintf(w, `</div></div>`)
-	}
-
-	fmt.Fprintf(w, `</div>`)
-}
-
-func (a *App) writeHeaderTotalsUpdate(w http.ResponseWriter, userID int, viewDate time.Time) {
-	weekStats := a.getWeekStats(userID, viewDate)
-
-	weekHours := 0.0
-	for _, day := range weekStats {
-		weekHours += day.TotalHours
-	}
-
-	monthStats := a.getMonthStats(userID, viewDate.Year(), viewDate.Month())
-
-	fmt.Fprintf(w, `<a href="/" class="week-hours" id="week-hours" title="Go to today" hx-swap-oob="outerHTML:#week-hours">This week: %s</a>`, formatHours(weekHours))
-	fmt.Fprintf(w, `<a href="/month/%s" class="month-hours" id="month-hours" title="Go to month view" hx-swap-oob="outerHTML:#month-hours">This month: %s</a>`, viewDate.Format("2006-01"), formatHours(monthStats.TotalHours))
-}
-
-func (a *App) getMonthStats(userID int, year int, month time.Month) MonthStats {
-	// First day of the month
-	firstDay := time.Date(year, month, 1, 0, 0, 0, 0, time.Local)
-	// Last day of the month
-	lastDay := firstDay.AddDate(0, 1, 0).AddDate(0, 0, -1)
-
-	// Start from Sunday of the week containing the first day
+// monthGridRange returns the first and last day of the calendar grid for a
+// month: the grid starts on a Sunday and ends on a Saturday.
+func monthGridRange(firstDay, lastDay time.Time) (time.Time, time.Time) {
 	startDate := firstDay
 	for startDate.Weekday() != time.Sunday {
 		startDate = startDate.AddDate(0, 0, -1)
 	}
 
-	// End on Saturday of the week containing the last day
 	endDate := lastDay
 	for endDate.Weekday() != time.Saturday {
 		endDate = endDate.AddDate(0, 0, 1)
 	}
+
+	return startDate, endDate
+}
+
+func (a *App) getMonthStats(ctx context.Context, userID int, year int, month time.Month) MonthStats {
+	firstDay := time.Date(year, month, 1, 0, 0, 0, 0, time.Now().Location())
+	lastDay := firstDay.AddDate(0, 1, 0).AddDate(0, 0, -1)
+	startDate, endDate := monthGridRange(firstDay, lastDay)
 
 	var (
 		monthDays    []MonthDay
@@ -560,21 +715,9 @@ func (a *App) getMonthStats(userID int, year int, month time.Month) MonthStats {
 
 	today := time.Now()
 
-	// Generate calendar grid (6 weeks max)
-	current := startDate
-	for current.Before(endDate.AddDate(0, 0, 1)) {
-		dayEntries := a.getEntriesForDate(userID, current)
-
-		// Calculate total duration for this day (only billable)
-		var dayDuration time.Duration
-
-		for _, entry := range dayEntries {
-			if entry.Billable {
-				dayDuration += entry.Duration()
-			}
-		}
-
-		dayHours := dayDuration.Hours()
+	for current := startDate; current.Before(endDate.AddDate(0, 0, 1)); current = current.AddDate(0, 0, 1) {
+		dayEntries := a.getEntriesForDate(ctx, userID, current)
+		dayHours := billableHours(dayEntries)
 		entryCount := len(dayEntries)
 
 		var firstEntryTitle string
@@ -582,7 +725,7 @@ func (a *App) getMonthStats(userID int, year int, month time.Month) MonthStats {
 			firstEntryTitle = dayEntries[0].Title()
 		}
 
-		monthDay := MonthDay{
+		monthDays = append(monthDays, MonthDay{
 			Date:       current,
 			DayNumber:  current.Day(),
 			IsToday:    isSameDay(current, today),
@@ -591,22 +734,14 @@ func (a *App) getMonthStats(userID int, year int, month time.Month) MonthStats {
 			EntryCount: entryCount,
 			FirstEntry: firstEntryTitle,
 			HasEntries: entryCount > 0,
-		}
-
-		monthDays = append(monthDays, monthDay)
+		})
 
 		// Only count days in the current month for totals
 		if current.Month() == month {
 			totalHours += dayHours
 			totalEntries += entryCount
 		}
-
-		current = current.AddDate(0, 0, 1)
 	}
-
-	// Previous and next month URLs
-	prevMonth := firstDay.AddDate(0, -1, 0)
-	nextMonth := firstDay.AddDate(0, 1, 0)
 
 	return MonthStats{
 		Year:         year,
@@ -615,74 +750,635 @@ func (a *App) getMonthStats(userID int, year int, month time.Month) MonthStats {
 		Days:         monthDays,
 		TotalHours:   totalHours,
 		TotalEntries: totalEntries,
-		PrevMonthURL: "/month/" + prevMonth.Format("2006-01"),
-		NextMonthURL: "/month/" + nextMonth.Format("2006-01"),
+		PrevMonthURL: "/month/" + firstDay.AddDate(0, -1, 0).Format(monthFormat),
+		NextMonthURL: "/month/" + firstDay.AddDate(0, 1, 0).Format(monthFormat),
 	}
 }
 
-type App struct {
-	db        *sql.DB
-	templates *template.Template
-	auth      *AuthService
-	config    Config
+// writeString writes s to the response, logging write failures.
+func writeString(writer http.ResponseWriter, s string) {
+	_, err := io.WriteString(writer, s)
+	if err != nil {
+		log.Printf("Error writing response: %v", err)
+	}
 }
 
-func (e TimeEntry) Duration() time.Duration {
-	if e.IsRunning {
-		if e.StartTime.IsZero() {
-			return 0
+func (a *App) writeWeekChartUpdate(ctx context.Context, writer http.ResponseWriter, userID int, viewDate time.Time) {
+	var builder strings.Builder
+
+	builder.WriteString(`<div hx-swap-oob="innerHTML:.chart-container">`)
+
+	for _, stat := range a.getWeekStats(ctx, userID, viewDate) {
+		builder.WriteString(`<div class="day-bar`)
+
+		if stat.IsToday {
+			builder.WriteString(` today`)
 		}
 
-		duration := time.Since(e.StartTime)
-		if duration < 0 {
-			return 0
+		if stat.IsViewDay {
+			builder.WriteString(` selected`)
 		}
 
-		return duration
+		fmt.Fprintf(&builder, `" onclick="window.location.href='%s'" title="%s, %s: %s">`,
+			stat.Date.Format("/"+dateFormat),
+			stat.DayName,
+			stat.Date.Format(dateFormat),
+			formatHours(stat.TotalHours))
+		builder.WriteString(`<div class="hours-label">`)
+
+		if stat.TotalHours > 0.0 {
+			builder.WriteString(formatHours(stat.TotalHours))
+		}
+
+		builder.WriteString(`</div>`)
+		fmt.Fprintf(&builder, `<div class="bar" style="height: %dpx;"></div>`, stat.BarHeight)
+		fmt.Fprintf(&builder,
+			`<div class="day-label"><div class="day-name">%s</div><div class="day-date">%s</div></div></div>`,
+			stat.DayName, stat.DateShort)
 	}
 
-	if e.EndTime.IsZero() || e.StartTime.IsZero() {
-		return 0
-	}
-
-	duration := e.EndTime.Sub(e.StartTime)
-	if duration < 0 {
-		return 0
-	}
-
-	return duration
+	builder.WriteString(`</div>`)
+	writeString(writer, builder.String())
 }
 
-func (e TimeEntry) DurationString() string {
-	d := e.Duration()
+func (a *App) writeHeaderTotalsUpdate(ctx context.Context, writer http.ResponseWriter, userID int, viewDate time.Time) {
+	weekHours := weekTotal(a.getWeekStats(ctx, userID, viewDate))
+	monthStats := a.getMonthStats(ctx, userID, viewDate.Year(), viewDate.Month())
 
-	// Handle negative durations
-	if d < 0 {
-		return "00:00:00"
-	}
+	const weekLink = `<a href="/" class="week-hours" id="week-hours" title="Go to today" ` +
+		`hx-swap-oob="outerHTML:#week-hours">This week: %s</a>`
 
-	hours := int(d.Hours())
-	minutes := int(d.Minutes()) % 60
-	seconds := int(d.Seconds()) % 60
+	const monthLink = `<a href="/month/%s" class="month-hours" id="month-hours" title="Go to month view" ` +
+		`hx-swap-oob="outerHTML:#month-hours">This month: %s</a>`
 
-	// Ensure positive values
-	if minutes < 0 {
-		minutes = 0
-	}
-
-	if seconds < 0 {
-		seconds = 0
-	}
-
-	return fmt.Sprintf("%02d:%02d:%02d", hours, minutes, seconds)
+	writeString(writer, fmt.Sprintf(weekLink, formatHours(weekHours)))
+	writeString(writer, fmt.Sprintf(monthLink, viewDate.Format(monthFormat), formatHours(monthStats.TotalHours)))
 }
 
-func NewApp() *App {
-	// Load configuration
-	config := LoadConfig()
+// requireUser returns the authenticated user or writes a 401 response.
+func requireUser(writer http.ResponseWriter, req *http.Request) *User {
+	user := GetUserFromContext(req)
+	if user == nil {
+		http.Error(writer, "User not found", http.StatusUnauthorized)
+	}
 
-	// Create template with custom functions
-	funcMap := template.FuncMap{
+	return user
+}
+
+// parseDateParam parses the {date} route variable.
+func parseDateParam(writer http.ResponseWriter, req *http.Request) (time.Time, bool) {
+	date, err := time.Parse(dateFormat, mux.Vars(req)["date"])
+	if err != nil {
+		http.Error(writer, "Invalid date. Please use format YYYY-MM-DD with a valid date (e.g., 2025-03-11)",
+			http.StatusBadRequest)
+
+		return time.Time{}, false
+	}
+
+	return date, true
+}
+
+// parseMonthParam parses the {month} route variable.
+func parseMonthParam(writer http.ResponseWriter, req *http.Request) (time.Time, bool) {
+	month, err := time.Parse(monthFormat, mux.Vars(req)["month"])
+	if err != nil {
+		http.Error(writer, "Invalid month. Please use format YYYY-MM (e.g., 2026-03)", http.StatusBadRequest)
+
+		return time.Time{}, false
+	}
+
+	return month, true
+}
+
+// parseEntryIDParam parses the {id} route variable.
+func parseEntryIDParam(writer http.ResponseWriter, req *http.Request) (int, bool) {
+	entryID, err := strconv.Atoi(mux.Vars(req)["id"])
+	if err != nil {
+		http.Error(writer, "Invalid ID", http.StatusBadRequest)
+
+		return 0, false
+	}
+
+	return entryID, true
+}
+
+// renderEntryRow renders a single time entry row.
+func (a *App) renderEntryRow(writer http.ResponseWriter, entry TimeEntry) error {
+	writer.Header().Set("Content-Type", "text/html")
+
+	err := a.templates.ExecuteTemplate(writer, "time_entry.html", entry)
+	if err != nil {
+		log.Printf("Error executing template: %v", err)
+		http.Error(writer, "Internal server error", http.StatusInternalServerError)
+
+		return fmt.Errorf("failed to render entry: %w", err)
+	}
+
+	return nil
+}
+
+// renderEntryUpdates renders an entry row plus out-of-band updates for
+// stopped entries, the week chart, and the header totals.
+func (a *App) renderEntryUpdates(ctx context.Context, writer http.ResponseWriter,
+	userID int, viewDate time.Time, entry TimeEntry, stoppedEntries []TimeEntry,
+) {
+	err := a.renderEntryRow(writer, entry)
+	if err != nil {
+		return
+	}
+
+	for _, stoppedEntry := range stoppedEntries {
+		writeString(writer, fmt.Sprintf(`<div hx-swap-oob="outerHTML:#entry-%d">`, stoppedEntry.ID))
+
+		err := a.templates.ExecuteTemplate(writer, "time_entry.html", stoppedEntry)
+		if err != nil {
+			log.Printf("Error executing template for stopped entry: %v", err)
+
+			continue
+		}
+
+		writeString(writer, `</div>`)
+	}
+
+	a.writeWeekChartUpdate(ctx, writer, userID, viewDate)
+	a.writeHeaderTotalsUpdate(ctx, writer, userID, viewDate)
+}
+
+func (a *App) handleIndex(writer http.ResponseWriter, req *http.Request) {
+	// Redirect root to today's date
+	http.Redirect(writer, req, "/"+todayStart().Format(dateFormat), http.StatusTemporaryRedirect)
+}
+
+func (a *App) handleDateView(writer http.ResponseWriter, req *http.Request) {
+	viewDate, validDate := parseDateParam(writer, req)
+	if !validDate {
+		return
+	}
+
+	user := requireUser(writer, req)
+	if user == nil {
+		return
+	}
+
+	ctx := req.Context()
+	dateEntries := a.getEntriesForDate(ctx, user.ID, viewDate)
+	weekStats := a.getWeekStats(ctx, user.ID, viewDate)
+	monthStats := a.getMonthStats(ctx, user.ID, viewDate.Year(), viewDate.Month())
+
+	data := struct {
+		Entries    []TimeEntry
+		ViewDate   time.Time
+		DayName    string
+		DateISO    string
+		PrevDayURL string
+		NextDayURL string
+		HasEntries bool
+		IsToday    bool
+		WeekStats  []DayStats
+		MonthURL   string
+		WeekHours  float64
+		MonthHours float64
+		User       *User
+		Snowflakes bool
+	}{
+		Entries:    dateEntries,
+		ViewDate:   viewDate,
+		DayName:    viewDate.Format("Monday"),
+		DateISO:    viewDate.Format(dateFormat),
+		PrevDayURL: "/" + viewDate.AddDate(0, 0, -1).Format(dateFormat),
+		NextDayURL: "/" + viewDate.AddDate(0, 0, 1).Format(dateFormat),
+		HasEntries: len(dateEntries) > 0,
+		IsToday:    isSameDay(viewDate, time.Now()),
+		WeekStats:  weekStats,
+		MonthURL:   "/month/" + viewDate.Format(monthFormat),
+		WeekHours:  weekTotal(weekStats),
+		MonthHours: monthStats.TotalHours,
+		User:       user,
+		Snowflakes: a.config.Snowflakes,
+	}
+
+	err := a.templates.ExecuteTemplate(writer, "index.html", data)
+	if err != nil {
+		log.Printf("Error executing template: %v", err)
+		http.Error(writer, "Internal server error", http.StatusInternalServerError)
+	}
+}
+
+func (a *App) handleMonthView(writer http.ResponseWriter, req *http.Request) {
+	viewDate, validMonth := parseMonthParam(writer, req)
+	if !validMonth {
+		return
+	}
+
+	user := requireUser(writer, req)
+	if user == nil {
+		return
+	}
+
+	ctx := req.Context()
+	monthStats := a.getMonthStats(ctx, user.ID, viewDate.Year(), viewDate.Month())
+	weekHours := weekTotal(a.getWeekStats(ctx, user.ID, time.Now()))
+
+	data := struct {
+		MonthStats MonthStats
+		ViewDate   time.Time
+		TodayURL   string
+		WeekHours  float64
+		MonthHours float64
+		User       *User
+	}{
+		MonthStats: monthStats,
+		ViewDate:   viewDate,
+		TodayURL:   "/" + time.Now().Format(dateFormat),
+		WeekHours:  weekHours,
+		MonthHours: monthStats.TotalHours,
+		User:       user,
+	}
+
+	err := a.templates.ExecuteTemplate(writer, "month.html", data)
+	if err != nil {
+		log.Printf("Error executing template: %v", err)
+		http.Error(writer, "Internal server error", http.StatusInternalServerError)
+	}
+}
+
+// KimaiTimeEntry represents a timesheet entry in Kimai format.
+type KimaiTimeEntry struct {
+	Project     int    `json:"project"`
+	Activity    int    `json:"activity"`
+	Begin       string `json:"begin"`
+	End         string `json:"end,omitempty"`
+	Description string `json:"description"`
+	Tags        string `json:"tags,omitempty"`
+	Billable    bool   `json:"billable"`
+}
+
+// toKimaiEntry converts a time entry into the Kimai import format.
+func toKimaiEntry(entry TimeEntry) KimaiTimeEntry {
+	kimaiEntry := KimaiTimeEntry{
+		Project:     1, // Default project ID - users should modify this
+		Activity:    1, // Default activity ID - users should modify this
+		Begin:       "",
+		End:         "",
+		Description: entry.Description,
+		Tags:        "",
+		Billable:    entry.Billable,
+	}
+
+	if !entry.IsRunning && !entry.EndTime.IsZero() {
+		beginTime, endTime := combineDateTimeRange(entry.Date, entry.StartTime, entry.EndTime)
+		kimaiEntry.Begin = beginTime.Format(kimaiFormat)
+		kimaiEntry.End = endTime.Format(kimaiFormat)
+
+		return kimaiEntry
+	}
+
+	// Running entry: anchor start to entry date, no end time
+	beginTime := time.Date(entry.Date.Year(), entry.Date.Month(), entry.Date.Day(),
+		entry.StartTime.Hour(), entry.StartTime.Minute(), entry.StartTime.Second(), 0, entry.StartTime.Location())
+	kimaiEntry.Begin = beginTime.Format(kimaiFormat)
+
+	return kimaiEntry
+}
+
+// writeKimaiExport sends entries as a Kimai-compatible JSON download.
+func (a *App) writeKimaiExport(writer http.ResponseWriter, entries []TimeEntry, name string) {
+	kimaiEntries := make([]KimaiTimeEntry, 0, len(entries))
+	for _, entry := range entries {
+		kimaiEntries = append(kimaiEntries, toKimaiEntry(entry))
+	}
+
+	writer.Header().Set("Content-Type", "application/json")
+	writer.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", "punchcard-export-"+name+".json"))
+
+	err := json.NewEncoder(writer).Encode(kimaiEntries)
+	if err != nil {
+		log.Printf("Error encoding JSON: %v", err)
+		http.Error(writer, "Failed to export data", http.StatusInternalServerError)
+	}
+}
+
+func (a *App) handleMonthExport(writer http.ResponseWriter, req *http.Request) {
+	viewDate, validMonth := parseMonthParam(writer, req)
+	if !validMonth {
+		return
+	}
+
+	user := requireUser(writer, req)
+	if user == nil {
+		return
+	}
+
+	monthEntries := a.getMonthEntries(req.Context(), user.ID, viewDate.Year(), viewDate.Month())
+	a.writeKimaiExport(writer, monthEntries, viewDate.Format(monthFormat))
+}
+
+func (a *App) handleDateExport(writer http.ResponseWriter, req *http.Request) {
+	viewDate, validDate := parseDateParam(writer, req)
+	if !validDate {
+		return
+	}
+
+	user := requireUser(writer, req)
+	if user == nil {
+		return
+	}
+
+	dateEntries := a.getEntriesForDate(req.Context(), user.ID, viewDate)
+	a.writeKimaiExport(writer, dateEntries, viewDate.Format(dateFormat))
+}
+
+func (a *App) handleAddEntry(writer http.ResponseWriter, req *http.Request) {
+	entryDate, validDate := parseDateParam(writer, req)
+	if !validDate {
+		return
+	}
+
+	user := requireUser(writer, req)
+	if user == nil {
+		return
+	}
+
+	description := req.FormValue("description")
+	if description == "" {
+		description = "Untitled Task"
+	}
+
+	ctx := req.Context()
+
+	// Only one timer may run at a time, so stop the others before starting.
+	stoppedEntries := a.stopRunningEntries(ctx, user.ID)
+
+	dayStart := time.Date(entryDate.Year(), entryDate.Month(), entryDate.Day(), 0, 0, 0, 0, entryDate.Location())
+
+	entry, err := a.createEntry(ctx, user.ID, description, dayStart)
+	if err != nil {
+		log.Printf("Error creating entry: %v", err)
+		http.Error(writer, "Internal server error", http.StatusInternalServerError)
+
+		return
+	}
+
+	a.renderEntryUpdates(ctx, writer, user.ID, entryDate, entry, stoppedEntries)
+}
+
+func (a *App) handleStartStop(writer http.ResponseWriter, req *http.Request) {
+	viewDate, validDate := parseDateParam(writer, req)
+	if !validDate {
+		return
+	}
+
+	entryID, ok := parseEntryIDParam(writer, req)
+	if !ok {
+		return
+	}
+
+	user := requireUser(writer, req)
+	if user == nil {
+		return
+	}
+
+	ctx := req.Context()
+
+	entry, stoppedEntries, err := a.toggleEntry(ctx, user.ID, entryID)
+	if err != nil {
+		log.Printf("Error toggling entry: %v", err)
+		http.Error(writer, "Entry not found", http.StatusNotFound)
+
+		return
+	}
+
+	a.renderEntryUpdates(ctx, writer, user.ID, viewDate, entry, stoppedEntries)
+}
+
+func (a *App) handleRunningStatus(writer http.ResponseWriter, req *http.Request) {
+	user := requireUser(writer, req)
+	if user == nil {
+		return
+	}
+
+	running, err := a.hasRunningEntry(req.Context(), user.ID)
+	if err != nil {
+		log.Printf("Error checking running status: %v", err)
+		http.Error(writer, "Internal server error", http.StatusInternalServerError)
+
+		return
+	}
+
+	writer.Header().Set("Content-Type", "application/json")
+
+	if running {
+		writeString(writer, `{"running":true}`)
+	} else {
+		writeString(writer, `{"running":false}`)
+	}
+}
+
+func (a *App) handleUpdateTimer(writer http.ResponseWriter, req *http.Request) {
+	entryID, ok := parseEntryIDParam(writer, req)
+	if !ok {
+		return
+	}
+
+	user := requireUser(writer, req)
+	if user == nil {
+		return
+	}
+
+	entry, err := a.getEntryByID(req.Context(), user.ID, entryID)
+	if err != nil {
+		http.Error(writer, "Entry not found", http.StatusNotFound)
+
+		return
+	}
+
+	writeString(writer, entry.DurationString())
+}
+
+func (a *App) handleEditTime(writer http.ResponseWriter, req *http.Request) {
+	viewDate, validDate := parseDateParam(writer, req)
+	if !validDate {
+		return
+	}
+
+	entryID, ok := parseEntryIDParam(writer, req)
+	if !ok {
+		return
+	}
+
+	user := requireUser(writer, req)
+	if user == nil {
+		return
+	}
+
+	duration, err := parseDuration(req.FormValue("duration"))
+	if err != nil {
+		http.Error(writer,
+			fmt.Sprintf("Invalid time format: %v. Use single number for hours (e.g., '2') or H:MM format (e.g., '1:30')", err),
+			http.StatusBadRequest)
+
+		return
+	}
+
+	ctx := req.Context()
+
+	entry, err := a.getEntryByID(ctx, user.ID, entryID)
+	if err != nil {
+		http.Error(writer, "Entry not found", http.StatusNotFound)
+
+		return
+	}
+
+	if entry.IsRunning {
+		http.Error(writer, "Cannot edit time for running entry", http.StatusBadRequest)
+
+		return
+	}
+
+	// Anchor the manual duration at 17:00 on the entry's date, start time = end - duration.
+	endTime := time.Date(entry.Date.Year(), entry.Date.Month(), entry.Date.Day(),
+		manualEntryEndHour, 0, 0, 0, time.Now().Location())
+	entry.StartTime = endTime.Add(-duration)
+	entry.EndTime = endTime
+
+	err = a.updateEntry(ctx, entry)
+	if err != nil {
+		log.Printf("Error updating entry: %v", err)
+		http.Error(writer, "Internal server error", http.StatusInternalServerError)
+
+		return
+	}
+
+	a.renderEntryUpdates(ctx, writer, user.ID, viewDate, entry, nil)
+}
+
+func (a *App) handleEditDescription(writer http.ResponseWriter, req *http.Request) {
+	entryID, ok := parseEntryIDParam(writer, req)
+	if !ok {
+		return
+	}
+
+	user := requireUser(writer, req)
+	if user == nil {
+		return
+	}
+
+	description := req.FormValue("description")
+	if description == "" {
+		http.Error(writer, "Description cannot be empty", http.StatusBadRequest)
+
+		return
+	}
+
+	ctx := req.Context()
+
+	entry, err := a.getEntryByID(ctx, user.ID, entryID)
+	if err != nil {
+		http.Error(writer, "Entry not found", http.StatusNotFound)
+
+		return
+	}
+
+	entry.Description = description
+
+	err = a.updateEntry(ctx, entry)
+	if err != nil {
+		log.Printf("Error updating entry: %v", err)
+		http.Error(writer, "Internal server error", http.StatusInternalServerError)
+
+		return
+	}
+
+	// renderEntryRow already reported the error to the client.
+	_ = a.renderEntryRow(writer, entry)
+}
+
+func (a *App) handleToggleBillable(writer http.ResponseWriter, req *http.Request) {
+	viewDate, validDate := parseDateParam(writer, req)
+	if !validDate {
+		return
+	}
+
+	entryID, ok := parseEntryIDParam(writer, req)
+	if !ok {
+		return
+	}
+
+	user := requireUser(writer, req)
+	if user == nil {
+		return
+	}
+
+	ctx := req.Context()
+
+	entry, err := a.getEntryByID(ctx, user.ID, entryID)
+	if err != nil {
+		http.Error(writer, "Entry not found", http.StatusNotFound)
+
+		return
+	}
+
+	entry.Billable = !entry.Billable
+
+	err = a.updateEntry(ctx, entry)
+	if err != nil {
+		log.Printf("Error updating entry: %v", err)
+		http.Error(writer, "Internal server error", http.StatusInternalServerError)
+
+		return
+	}
+
+	a.renderEntryUpdates(ctx, writer, user.ID, viewDate, entry, nil)
+}
+
+func (a *App) handleDeleteEntry(writer http.ResponseWriter, req *http.Request) {
+	viewDate, validDate := parseDateParam(writer, req)
+	if !validDate {
+		return
+	}
+
+	entryID, ok := parseEntryIDParam(writer, req)
+	if !ok {
+		return
+	}
+
+	user := requireUser(writer, req)
+	if user == nil {
+		return
+	}
+
+	ctx := req.Context()
+
+	err := a.deleteEntry(ctx, user.ID, entryID)
+	if err != nil {
+		http.Error(writer, "Entry not found", http.StatusNotFound)
+
+		return
+	}
+
+	writer.Header().Set("Content-Type", "text/html")
+
+	// Show the empty state when the last entry of the day was deleted.
+	if len(a.getEntriesForDate(ctx, user.ID, viewDate)) == 0 {
+		dayText := "this day"
+		if isSameDay(viewDate, time.Now()) {
+			dayText = "today"
+		}
+
+		writeString(writer, fmt.Sprintf(`<div hx-swap-oob="innerHTML:#entries">
+			<div class="empty-state" id="empty-state">
+				<p>No time entries for %s yet. Add your first task above! 🚀</p>
+			</div>
+		</div>`, dayText))
+	}
+
+	a.writeWeekChartUpdate(ctx, writer, user.ID, viewDate)
+	a.writeHeaderTotalsUpdate(ctx, writer, user.ID, viewDate)
+}
+
+// templateFuncs returns the helper functions available to templates.
+func templateFuncs() template.FuncMap {
+	return template.FuncMap{
 		"sub": func(a, b int) int {
 			return a - b
 		},
@@ -695,13 +1391,13 @@ func NewApp() *App {
 		},
 		"fmtHours": formatHours,
 		"workingDaysInMonth": func(year int, month time.Month) float64 {
-			firstDay := time.Date(year, month, 1, 0, 0, 0, 0, time.Local)
+			firstDay := time.Date(year, month, 1, 0, 0, 0, 0, time.Now().Location())
 			lastDay := firstDay.AddDate(0, 1, 0).AddDate(0, 0, -1)
 
 			workingDays := 0
 
-			for d := firstDay; !d.After(lastDay); d = d.AddDate(0, 0, 1) {
-				if d.Weekday() != time.Saturday && d.Weekday() != time.Sunday {
+			for day := firstDay; !day.After(lastDay); day = day.AddDate(0, 0, 1) {
+				if day.Weekday() != time.Saturday && day.Weekday() != time.Sunday {
 					workingDays++
 				}
 			}
@@ -709,50 +1405,23 @@ func NewApp() *App {
 			return float64(workingDays)
 		},
 	}
-
-	tmpl := template.Must(template.New("").Funcs(funcMap).ParseFS(templateFS, "templates/*.html"))
-
-	// Initialize database
-	db, err := initDatabase(config.DatabaseURL)
-	if err != nil {
-		log.Fatal("Failed to initialize database:", err)
-	}
-
-	// Validate and initialize auth service (OIDC required)
-	if err := config.ValidateOIDCConfig(); err != nil {
-		log.Fatal("OIDC configuration required:", err)
-	}
-
-	authService, err := NewAuthService(db, config.OIDC)
-	if err != nil {
-		log.Fatal("Failed to initialize auth service:", err)
-	}
-
-	log.Printf("OIDC authentication enabled with issuer: %s", config.OIDC.IssuerURL)
-
-	return &App{
-		db:        db,
-		templates: tmpl,
-		auth:      authService,
-		config:    config,
-	}
 }
 
-func initDatabase(databasePath string) (*sql.DB, error) {
-	db, err := sql.Open("sqlite3", databasePath)
+func initDatabase(ctx context.Context, databasePath string) (*sql.DB, error) {
+	database, err := sql.Open("sqlite3", databasePath)
+	if err != nil {
+		return nil, fmt.Errorf("failed to open database: %w", err)
+	}
+
+	err = createTables(ctx, database)
 	if err != nil {
 		return nil, err
 	}
 
-	// Create tables
-	if err := createTables(db); err != nil {
-		return nil, err
-	}
-
-	return db, nil
+	return database, nil
 }
 
-func createTables(db *sql.DB) error {
+func createTables(ctx context.Context, database *sql.DB) error {
 	schema := `
 	-- Users table for storing OIDC user information
 	CREATE TABLE IF NOT EXISTS users (
@@ -798,950 +1467,59 @@ func createTables(db *sql.DB) error {
 	CREATE INDEX IF NOT EXISTS idx_time_entries_running ON time_entries(is_running);
 	`
 
-	_, err := db.Exec(schema)
+	_, err := database.ExecContext(ctx, schema)
+	if err != nil {
+		return fmt.Errorf("failed to create tables: %w", err)
+	}
 
-	return err
+	return nil
 }
 
-func (a *App) handleIndex(w http.ResponseWriter, r *http.Request) {
-	// Redirect root to today's date
-	today := todayStart()
-	todayURL := "/" + today.Format("2006-01-02")
-	http.Redirect(w, r, todayURL, http.StatusTemporaryRedirect)
-}
+// newRouter wires up all HTTP routes.
+func newRouter(app *App) (*mux.Router, error) {
+	router := mux.NewRouter()
 
-func (a *App) handleDateView(w http.ResponseWriter, r *http.Request) {
-	vars := mux.Vars(r)
-	dateStr := vars["date"]
-
-	// Parse the date from URL
-	viewDate, err := time.Parse("2006-01-02", dateStr)
+	// Serve static files (CSS, JS) from embedded filesystem
+	staticSub, err := fs.Sub(staticFS, "static")
 	if err != nil {
-		http.Error(w, "Invalid date. Please use format YYYY-MM-DD with a valid date (e.g., 2025-03-11)", http.StatusBadRequest)
-
-		return
-	}
-
-	// Get user from context
-	user := GetUserFromContext(r)
-	if user == nil {
-		http.Error(w, "User not found", http.StatusUnauthorized)
-
-		return
-	}
-
-	userID := user.ID
-
-	// Get entries for this specific date
-	dateEntries := a.getEntriesForDate(userID, viewDate)
-
-	// Calculate previous and next day URLs
-	prevDay := viewDate.AddDate(0, 0, -1)
-	nextDay := viewDate.AddDate(0, 0, 1)
-
-	// Get week statistics
-	weekStats := a.getWeekStats(userID, viewDate)
-
-	// Calculate hours for header
-	weekHours := 0.0
-	for _, day := range weekStats {
-		weekHours += day.TotalHours
-	}
-
-	monthStats := a.getMonthStats(userID, viewDate.Year(), viewDate.Month())
-	monthHours := monthStats.TotalHours
-
-	data := struct {
-		Entries    []TimeEntry
-		ViewDate   time.Time
-		DayName    string
-		DateISO    string
-		PrevDayURL string
-		NextDayURL string
-		HasEntries bool
-		IsToday    bool
-		WeekStats  []DayStats
-		MonthURL   string
-		WeekHours  float64
-		MonthHours float64
-		User       *User
-		Snowflakes bool
-	}{
-		Entries:    dateEntries,
-		ViewDate:   viewDate,
-		DayName:    viewDate.Format("Monday"),
-		DateISO:    viewDate.Format("2006-01-02"),
-		PrevDayURL: "/" + prevDay.Format("2006-01-02"),
-		NextDayURL: "/" + nextDay.Format("2006-01-02"),
-		HasEntries: len(dateEntries) > 0,
-		IsToday:    isSameDay(viewDate, time.Now()),
-		WeekStats:  weekStats,
-		MonthURL:   "/month/" + viewDate.Format("2006-01"),
-		WeekHours:  weekHours,
-		MonthHours: monthHours,
-		User:       GetUserFromContext(r),
-		Snowflakes: a.config.Snowflakes,
-	}
-
-	if err := a.templates.ExecuteTemplate(w, "index.html", data); err != nil {
-		log.Printf("Error executing template: %v", err)
-		http.Error(w, "Internal server error", http.StatusInternalServerError)
-	}
-}
-
-func (a *App) handleMonthView(w http.ResponseWriter, r *http.Request) {
-	vars := mux.Vars(r)
-	monthStr := vars["month"]
-
-	// Parse the month from URL (format: YYYY-MM)
-	viewDate, err := time.Parse("2006-01", monthStr)
-	if err != nil {
-		http.Error(w, "Invalid month. Please use format YYYY-MM (e.g., 2026-03)", http.StatusBadRequest)
-
-		return
-	}
-
-	// Get user from context
-	user := GetUserFromContext(r)
-	if user == nil {
-		http.Error(w, "User not found", http.StatusUnauthorized)
-
-		return
-	}
-
-	userID := user.ID
-
-	// Get month statistics
-	monthStats := a.getMonthStats(userID, viewDate.Year(), viewDate.Month())
-
-	// Calculate week hours for current week
-	now := time.Now()
-	weekStats := a.getWeekStats(userID, now)
-
-	weekHours := 0.0
-	for _, day := range weekStats {
-		weekHours += day.TotalHours
-	}
-
-	data := struct {
-		MonthStats MonthStats
-		ViewDate   time.Time
-		TodayURL   string
-		WeekHours  float64
-		MonthHours float64
-		User       *User
-	}{
-		MonthStats: monthStats,
-		ViewDate:   viewDate,
-		TodayURL:   "/" + time.Now().Format("2006-01-02"),
-		WeekHours:  weekHours,
-		MonthHours: monthStats.TotalHours,
-		User:       GetUserFromContext(r),
-	}
-
-	if err := a.templates.ExecuteTemplate(w, "month.html", data); err != nil {
-		log.Printf("Error executing template: %v", err)
-		http.Error(w, "Internal server error", http.StatusInternalServerError)
-	}
-}
-
-// KimaiTimeEntry represents a timesheet entry in Kimai format.
-type KimaiTimeEntry struct {
-	Project     int    `json:"project"`
-	Activity    int    `json:"activity"`
-	Begin       string `json:"begin"`
-	End         string `json:"end,omitempty"`
-	Description string `json:"description"`
-	Tags        string `json:"tags,omitempty"`
-	Billable    bool   `json:"billable"`
-}
-
-func (a *App) handleMonthExport(w http.ResponseWriter, r *http.Request) {
-	vars := mux.Vars(r)
-	monthStr := vars["month"]
-
-	// Parse the month from URL (format: YYYY-MM)
-	viewDate, err := time.Parse("2006-01", monthStr)
-	if err != nil {
-		http.Error(w, "Invalid month. Please use format YYYY-MM (e.g., 2024-03)", http.StatusBadRequest)
-
-		return
-	}
-
-	// Get user from context
-	user := GetUserFromContext(r)
-	if user == nil {
-		http.Error(w, "User not found", http.StatusUnauthorized)
-
-		return
-	}
-
-	userID := user.ID
-
-	// Get all entries for the month
-	monthEntries := a.getMonthEntries(userID, viewDate.Year(), viewDate.Month())
-
-	// Convert to Kimai format
-	kimaiEntries := make([]KimaiTimeEntry, 0, len(monthEntries))
-	for _, entry := range monthEntries {
-		kimaiEntry := KimaiTimeEntry{
-			Project:     1, // Default project ID - users should modify this
-			Activity:    1, // Default activity ID - users should modify this
-			Description: entry.Description,
-			Billable:    entry.Billable,
-		}
-
-		if !entry.IsRunning && !entry.EndTime.IsZero() {
-			beginTime, endTime := combineDateTimeRange(entry.Date, entry.StartTime, entry.EndTime)
-			kimaiEntry.Begin = beginTime.Format("2006-01-02T15:04:05")
-			kimaiEntry.End = endTime.Format("2006-01-02T15:04:05")
-		} else {
-			// Running entry: anchor start to entry date, no end time
-			beginTime := time.Date(entry.Date.Year(), entry.Date.Month(), entry.Date.Day(),
-				entry.StartTime.Hour(), entry.StartTime.Minute(), entry.StartTime.Second(), 0, entry.StartTime.Location())
-			kimaiEntry.Begin = beginTime.Format("2006-01-02T15:04:05")
-		}
-
-		kimaiEntries = append(kimaiEntries, kimaiEntry)
-	}
-
-	// Set headers for JSON download
-	filename := fmt.Sprintf("punchcard-export-%s.json", monthStr)
-
-	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=\"%s\"", filename))
-
-	// Encode and send JSON
-	if err := json.NewEncoder(w).Encode(kimaiEntries); err != nil {
-		log.Printf("Error encoding JSON: %v", err)
-		http.Error(w, "Failed to export data", http.StatusInternalServerError)
-	}
-}
-
-func (a *App) getMonthEntries(userID int, year int, month time.Month) []TimeEntry {
-	// First day of the month
-	firstDay := time.Date(year, month, 1, 0, 0, 0, 0, time.Local)
-	// First day of next month
-	lastDay := firstDay.AddDate(0, 1, 0)
-
-	query := `
-		SELECT id, description, date, start_time, end_time, is_running, billable 
-		FROM time_entries 
-		WHERE user_id = ? AND date >= ? AND date < ?
-		ORDER BY start_time ASC
-	`
-
-	rows, err := a.db.Query(query, userID, firstDay.Format("2006-01-02"), lastDay.Format("2006-01-02"))
-	if err != nil {
-		log.Printf("Error querying month entries: %v", err)
-
-		return []TimeEntry{}
-	}
-	defer rows.Close()
-
-	var entries []TimeEntry
-
-	for rows.Next() {
-		var (
-			entry                      TimeEntry
-			dateStr                    string
-			startTimeUnix, endTimeUnix sql.NullInt64
-		)
-
-		err := rows.Scan(&entry.ID, &entry.Description, &dateStr, &startTimeUnix, &endTimeUnix, &entry.IsRunning, &entry.Billable)
-		if err != nil {
-			log.Printf("Error scanning entry: %v", err)
-
-			continue
-		}
-
-		// Parse date
-		if entry.Date, err = parseDate(dateStr); err != nil {
-			log.Printf("Error parsing date: %v", err)
-
-			continue
-		}
-
-		if startTimeUnix.Valid {
-			entry.StartTime = time.Unix(startTimeUnix.Int64, 0)
-		}
-
-		if endTimeUnix.Valid {
-			entry.EndTime = time.Unix(endTimeUnix.Int64, 0)
-		}
-
-		entries = append(entries, entry)
-	}
-
-	if err := rows.Err(); err != nil {
-		log.Printf("Error iterating month entries: %v", err)
-	}
-
-	return entries
-}
-
-func (a *App) handleDateExport(w http.ResponseWriter, r *http.Request) {
-	vars := mux.Vars(r)
-	dateStr := vars["date"]
-
-	// Parse the date from URL
-	viewDate, err := time.Parse("2006-01-02", dateStr)
-	if err != nil {
-		http.Error(w, "Invalid date. Please use format YYYY-MM-DD", http.StatusBadRequest)
-
-		return
-	}
-
-	// Get user from context
-	user := GetUserFromContext(r)
-	if user == nil {
-		http.Error(w, "User not found", http.StatusUnauthorized)
-
-		return
-	}
-
-	userID := user.ID
-
-	// Get entries for this specific date
-	dateEntries := a.getEntriesForDate(userID, viewDate)
-
-	// Convert to Kimai format
-	kimaiEntries := make([]KimaiTimeEntry, 0, len(dateEntries))
-	for _, entry := range dateEntries {
-		kimaiEntry := KimaiTimeEntry{
-			Project:     1, // Default project ID - users should modify this
-			Activity:    1, // Default activity ID - users should modify this
-			Description: entry.Description,
-			Billable:    entry.Billable,
-		}
-
-		if !entry.IsRunning && !entry.EndTime.IsZero() {
-			beginTime, endTime := combineDateTimeRange(entry.Date, entry.StartTime, entry.EndTime)
-			kimaiEntry.Begin = beginTime.Format("2006-01-02T15:04:05")
-			kimaiEntry.End = endTime.Format("2006-01-02T15:04:05")
-		} else {
-			// Running entry: anchor start to entry date, no end time
-			beginTime := time.Date(entry.Date.Year(), entry.Date.Month(), entry.Date.Day(),
-				entry.StartTime.Hour(), entry.StartTime.Minute(), entry.StartTime.Second(), 0, entry.StartTime.Location())
-			kimaiEntry.Begin = beginTime.Format("2006-01-02T15:04:05")
-		}
-
-		kimaiEntries = append(kimaiEntries, kimaiEntry)
-	}
-
-	// Set headers for JSON download
-	filename := fmt.Sprintf("punchcard-export-%s.json", dateStr)
-
-	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=\"%s\"", filename))
-
-	// Encode and send JSON
-	if err := json.NewEncoder(w).Encode(kimaiEntries); err != nil {
-		log.Printf("Error encoding JSON: %v", err)
-		http.Error(w, "Failed to export data", http.StatusInternalServerError)
-	}
-}
-
-func (a *App) handleAddEntry(w http.ResponseWriter, r *http.Request) {
-	vars := mux.Vars(r)
-	dateStr := vars["date"]
-
-	// Parse the date from URL
-	entryDate, err := time.Parse("2006-01-02", dateStr)
-	if err != nil {
-		http.Error(w, "Invalid date. Please use format YYYY-MM-DD with a valid date", http.StatusBadRequest)
-
-		return
-	}
-
-	// Get user from context
-	user := GetUserFromContext(r)
-	if user == nil {
-		http.Error(w, "User not found", http.StatusUnauthorized)
-
-		return
-	}
-
-	userID := user.ID
-
-	description := r.FormValue("description")
-	if description == "" {
-		description = "Untitled Task"
-	}
-
-	// Stop any currently running timers for this date
-	dayStart := time.Date(entryDate.Year(), entryDate.Month(), entryDate.Day(), 0, 0, 0, 0, entryDate.Location())
-
-	stoppedEntries, err := a.stopRunningEntries(userID)
-	if err != nil {
-		log.Printf("Error stopping running entries: %v", err)
-		http.Error(w, "Internal server error", http.StatusInternalServerError)
-
-		return
-	}
-
-	// Create new entry and start it automatically
-	entry, err := a.createEntry(userID, description, dayStart)
-	if err != nil {
-		log.Printf("Error creating entry: %v", err)
-		http.Error(w, "Internal server error", http.StatusInternalServerError)
-
-		return
-	}
-
-	// Set content type and return response with out-of-band updates for stopped timers
-	w.Header().Set("Content-Type", "text/html")
-
-	// Return the new entry
-	if err := a.templates.ExecuteTemplate(w, "time_entry.html", entry); err != nil {
-		log.Printf("Error executing template: %v", err)
-		w.WriteHeader(http.StatusInternalServerError)
-		fmt.Fprint(w, "Internal server error")
-
-		return
-	}
-
-	// Add out-of-band updates for any stopped entries
-	for _, stoppedEntry := range stoppedEntries {
-		fmt.Fprintf(w, `<div hx-swap-oob="outerHTML:#entry-%d">`, stoppedEntry.ID)
-
-		err := a.templates.ExecuteTemplate(w, "time_entry.html", stoppedEntry)
-		if err != nil {
-			log.Printf("Error executing template for stopped entry: %v", err)
-
-			continue
-		}
-
-		fmt.Fprintf(w, `</div>`)
-	}
-
-	// Update the week chart with out-of-band swap
-	a.writeWeekChartUpdate(w, userID, entryDate)
-	a.writeHeaderTotalsUpdate(w, userID, entryDate)
-}
-
-func (a *App) handleStartStop(w http.ResponseWriter, r *http.Request) {
-	vars := mux.Vars(r)
-	dateStr := vars["date"]
-	idStr := vars["id"]
-
-	// Parse the date from URL
-	viewDate, err := time.Parse("2006-01-02", dateStr)
-	if err != nil {
-		http.Error(w, "Invalid date. Please use format YYYY-MM-DD with a valid date", http.StatusBadRequest)
-
-		return
-	}
-
-	id, err := strconv.Atoi(idStr)
-	if err != nil {
-		http.Error(w, "Invalid ID", http.StatusBadRequest)
-
-		return
-	}
-
-	// Get user from context
-	user := GetUserFromContext(r)
-	if user == nil {
-		http.Error(w, "User not found", http.StatusUnauthorized)
-
-		return
-	}
-
-	userID := user.ID
-
-	// Find the target entry (with user verification)
-	targetEntry, err := a.getEntryById(userID, id)
-	if err != nil {
-		http.Error(w, "Entry not found", http.StatusNotFound)
-
-		return
-	}
-
-	var stoppedEntries []TimeEntry
-
-	if targetEntry.IsRunning {
-		// Stop the target timer
-		targetEntry.IsRunning = false
-		targetEntry.EndTime = time.Now()
-	} else {
-		// Stop any other running timers from this date before starting this one
-		stoppedEntries, err = a.stopRunningEntries(userID)
-		if err != nil {
-			log.Printf("Error stopping running entries: %v", err)
-			http.Error(w, "Internal server error", http.StatusInternalServerError)
-
-			return
-		}
-
-		// Calculate accumulated time and restart timer
-		var accumulatedTime time.Duration
-		if !targetEntry.StartTime.IsZero() && !targetEntry.EndTime.IsZero() {
-			// Timer has been stopped before, preserve accumulated time
-			accumulatedTime = targetEntry.EndTime.Sub(targetEntry.StartTime)
-		}
-
-		// Start the timer - adjust StartTime to preserve accumulated duration
-		targetEntry.IsRunning = true
-		targetEntry.StartTime = time.Now().Add(-accumulatedTime)
-		targetEntry.EndTime = time.Time{} // Reset end time
-	}
-
-	// Update the entry in database
-	if err := a.updateEntry(targetEntry); err != nil {
-		log.Printf("Error updating entry: %v", err)
-		http.Error(w, "Internal server error", http.StatusInternalServerError)
-
-		return
-	}
-
-	// Set content type and return updated row HTML
-	w.Header().Set("Content-Type", "text/html")
-
-	if err := a.templates.ExecuteTemplate(w, "time_entry.html", targetEntry); err != nil {
-		log.Printf("Error executing template: %v", err)
-		w.WriteHeader(http.StatusInternalServerError)
-		fmt.Fprint(w, "Internal server error")
-
-		return
-	}
-
-	// Add out-of-band updates for any stopped entries
-	for _, stoppedEntry := range stoppedEntries {
-		fmt.Fprintf(w, `<div hx-swap-oob="outerHTML:#entry-%d">`, stoppedEntry.ID)
-
-		err := a.templates.ExecuteTemplate(w, "time_entry.html", stoppedEntry)
-		if err != nil {
-			log.Printf("Error executing template for stopped entry: %v", err)
-
-			continue
-		}
-
-		fmt.Fprintf(w, `</div>`)
-	}
-
-	// Update the week chart with out-of-band swap
-	a.writeWeekChartUpdate(w, userID, viewDate)
-	a.writeHeaderTotalsUpdate(w, userID, viewDate)
-}
-
-func (a *App) getRunningEntry(userID int) (*TimeEntry, error) {
-	query := `
-		SELECT id, description, date, start_time, end_time, is_running, billable
-		FROM time_entries
-		WHERE user_id = ? AND is_running = true
-		LIMIT 1
-	`
-
-	var (
-		entry                      TimeEntry
-		dateStr                    string
-		startTimeUnix, endTimeUnix sql.NullInt64
-	)
-
-	err := a.db.QueryRow(query, userID).Scan(&entry.ID, &entry.Description, &dateStr, &startTimeUnix, &endTimeUnix, &entry.IsRunning, &entry.Billable)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, nil
-	}
-
-	if err != nil {
-		return nil, err
-	}
-
-	if entry.Date, err = parseDate(dateStr); err != nil {
-		return nil, err
-	}
-
-	if startTimeUnix.Valid {
-		entry.StartTime = time.Unix(startTimeUnix.Int64, 0)
-	}
-
-	if endTimeUnix.Valid {
-		entry.EndTime = time.Unix(endTimeUnix.Int64, 0)
-	}
-
-	return &entry, nil
-}
-
-func (a *App) handleRunningStatus(w http.ResponseWriter, r *http.Request) {
-	user := GetUserFromContext(r)
-	if user == nil {
-		http.Error(w, "User not found", http.StatusUnauthorized)
-
-		return
-	}
-
-	entry, err := a.getRunningEntry(user.ID)
-	if err != nil {
-		log.Printf("Error checking running status: %v", err)
-		http.Error(w, "Internal server error", http.StatusInternalServerError)
-
-		return
-	}
-
-	w.Header().Set("Content-Type", "application/json")
-
-	if entry == nil {
-		fmt.Fprint(w, `{"running":false}`)
-	} else {
-		fmt.Fprint(w, `{"running":true}`)
-	}
-}
-
-func (a *App) handleUpdateTimer(w http.ResponseWriter, r *http.Request) {
-	vars := mux.Vars(r)
-	idStr := vars["id"]
-
-	id, err := strconv.Atoi(idStr)
-	if err != nil {
-		http.Error(w, "Invalid ID", http.StatusBadRequest)
-
-		return
-	}
-
-	// Get user from context
-	user := GetUserFromContext(r)
-	if user == nil {
-		http.Error(w, "User not found", http.StatusUnauthorized)
-
-		return
-	}
-
-	userID := user.ID
-
-	// Find the entry and return its duration
-	entry, err := a.getEntryById(userID, id)
-	if err != nil {
-		http.Error(w, "Entry not found", http.StatusNotFound)
-
-		return
-	}
-
-	fmt.Fprint(w, entry.DurationString())
-}
-
-func (a *App) handleEditTime(w http.ResponseWriter, r *http.Request) {
-	vars := mux.Vars(r)
-	dateStr := vars["date"]
-	idStr := vars["id"]
-
-	// Parse the date from URL
-	viewDate, err := time.Parse("2006-01-02", dateStr)
-	if err != nil {
-		http.Error(w, "Invalid date. Please use format YYYY-MM-DD with a valid date", http.StatusBadRequest)
-
-		return
-	}
-
-	id, err := strconv.Atoi(idStr)
-	if err != nil {
-		http.Error(w, "Invalid ID", http.StatusBadRequest)
-
-		return
-	}
-
-	// Get user from context
-	user := GetUserFromContext(r)
-	if user == nil {
-		http.Error(w, "User not found", http.StatusUnauthorized)
-
-		return
-	}
-
-	userID := user.ID
-
-	// Handle time update
-	timeStr := r.FormValue("duration")
-
-	duration, err := parseDuration(timeStr)
-	if err != nil {
-		http.Error(w, fmt.Sprintf("Invalid time format: %v. Use single number for hours (e.g., '2') or H:MM format (e.g., '1:30')", err), http.StatusBadRequest)
-
-		return
-	}
-
-	// Find and update the entry
-	entry, err := a.getEntryById(userID, id)
-	if err != nil {
-		http.Error(w, "Entry not found", http.StatusNotFound)
-
-		return
-	}
-
-	if entry.IsRunning {
-		http.Error(w, "Cannot edit time for running entry", http.StatusBadRequest)
-
-		return
-	}
-
-	// Set manual duration anchored to the entry's actual date
-	// Place the end time at 17:00 on the entry's date, start time = end - duration
-	entryDate := entry.Date
-	endTime := time.Date(entryDate.Year(), entryDate.Month(), entryDate.Day(), 17, 0, 0, 0, time.Local)
-	entry.StartTime = endTime.Add(-duration)
-	entry.EndTime = endTime
-
-	// Update in database
-	if err := a.updateEntry(entry); err != nil {
-		log.Printf("Error updating entry: %v", err)
-		http.Error(w, "Internal server error", http.StatusInternalServerError)
-
-		return
-	}
-
-	// Return updated entry
-	w.Header().Set("Content-Type", "text/html")
-
-	if err := a.templates.ExecuteTemplate(w, "time_entry.html", entry); err != nil {
-		log.Printf("Error executing template: %v", err)
-		w.WriteHeader(http.StatusInternalServerError)
-		fmt.Fprint(w, "Internal server error")
-
-		return
-	}
-
-	// Update the week chart with out-of-band swap
-	a.writeWeekChartUpdate(w, userID, viewDate)
-	a.writeHeaderTotalsUpdate(w, userID, viewDate)
-}
-
-func (a *App) handleEditDescription(w http.ResponseWriter, r *http.Request) {
-	vars := mux.Vars(r)
-	idStr := vars["id"]
-
-	id, err := strconv.Atoi(idStr)
-	if err != nil {
-		http.Error(w, "Invalid ID", http.StatusBadRequest)
-
-		return
-	}
-
-	// Get user from context
-	user := GetUserFromContext(r)
-	if user == nil {
-		http.Error(w, "User not found", http.StatusUnauthorized)
-
-		return
-	}
-
-	userID := user.ID
-
-	description := r.FormValue("description")
-	if description == "" {
-		http.Error(w, "Description cannot be empty", http.StatusBadRequest)
-
-		return
-	}
-
-	// Find and update the entry
-	entry, err := a.getEntryById(userID, id)
-	if err != nil {
-		http.Error(w, "Entry not found", http.StatusNotFound)
-
-		return
-	}
-
-	entry.Description = description
-
-	// Update in database
-	if err := a.updateEntry(entry); err != nil {
-		log.Printf("Error updating entry: %v", err)
-		http.Error(w, "Internal server error", http.StatusInternalServerError)
-
-		return
-	}
-
-	// Return updated entry
-	w.Header().Set("Content-Type", "text/html")
-
-	if err := a.templates.ExecuteTemplate(w, "time_entry.html", entry); err != nil {
-		log.Printf("Error executing template: %v", err)
-		w.WriteHeader(http.StatusInternalServerError)
-		fmt.Fprint(w, "Internal server error")
-
-		return
-	}
-}
-
-func (a *App) handleToggleBillable(w http.ResponseWriter, r *http.Request) {
-	vars := mux.Vars(r)
-	dateStr := vars["date"]
-	idStr := vars["id"]
-
-	// Parse the date from URL
-	viewDate, err := time.Parse("2006-01-02", dateStr)
-	if err != nil {
-		http.Error(w, "Invalid date. Please use format YYYY-MM-DD", http.StatusBadRequest)
-
-		return
-	}
-
-	id, err := strconv.Atoi(idStr)
-	if err != nil {
-		http.Error(w, "Invalid ID", http.StatusBadRequest)
-
-		return
-	}
-
-	// Get user from context
-	user := GetUserFromContext(r)
-	if user == nil {
-		http.Error(w, "User not found", http.StatusUnauthorized)
-
-		return
-	}
-
-	userID := user.ID
-
-	// Find and update the entry
-	entry, err := a.getEntryById(userID, id)
-	if err != nil {
-		http.Error(w, "Entry not found", http.StatusNotFound)
-
-		return
-	}
-
-	// Toggle billable status
-	entry.Billable = !entry.Billable
-
-	// Update in database
-	if err := a.updateEntry(entry); err != nil {
-		log.Printf("Error updating entry: %v", err)
-		http.Error(w, "Internal server error", http.StatusInternalServerError)
-
-		return
-	}
-
-	// Return updated entry
-	w.Header().Set("Content-Type", "text/html")
-
-	if err := a.templates.ExecuteTemplate(w, "time_entry.html", entry); err != nil {
-		log.Printf("Error executing template: %v", err)
-		w.WriteHeader(http.StatusInternalServerError)
-		fmt.Fprint(w, "Internal server error")
-
-		return
-	}
-
-	// Update the week chart with out-of-band swap
-	a.writeWeekChartUpdate(w, userID, viewDate)
-	a.writeHeaderTotalsUpdate(w, userID, viewDate)
-}
-
-func (a *App) handleDeleteEntry(w http.ResponseWriter, r *http.Request) {
-	vars := mux.Vars(r)
-	dateStr := vars["date"]
-	idStr := vars["id"]
-
-	// Parse the date from URL
-	viewDate, err := time.Parse("2006-01-02", dateStr)
-	if err != nil {
-		http.Error(w, "Invalid date. Please use format YYYY-MM-DD with a valid date", http.StatusBadRequest)
-
-		return
-	}
-
-	id, err := strconv.Atoi(idStr)
-	if err != nil {
-		http.Error(w, "Invalid ID", http.StatusBadRequest)
-
-		return
-	}
-
-	// Get user from context
-	user := GetUserFromContext(r)
-	if user == nil {
-		http.Error(w, "User not found", http.StatusUnauthorized)
-
-		return
-	}
-
-	userID := user.ID
-
-	// Delete the entry from database
-	if err := a.deleteEntry(userID, id); err != nil {
-		http.Error(w, "Entry not found", http.StatusNotFound)
-
-		return
-	}
-
-	// Set content type
-	w.Header().Set("Content-Type", "text/html")
-
-	// Check if we need to show empty state for this date
-	dateEntries := a.getEntriesForDate(userID, viewDate)
-	if len(dateEntries) == 0 {
-		// Return empty state HTML with out-of-band swap to replace entries container
-		dayText := "this day"
-		if isSameDay(viewDate, time.Now()) {
-			dayText = "today"
-		}
-
-		fmt.Fprintf(w, `<div hx-swap-oob="innerHTML:#entries">
-			<div class="empty-state" id="empty-state">
-				<p>No time entries for %s yet. Add your first task above! 🚀</p>
-			</div>
-		</div>`, dayText)
-	} else {
-		// Just return empty response - HTMX will remove the element
-		w.WriteHeader(http.StatusOK)
-	}
-
-	// Update the week chart with out-of-band swap
-	a.writeWeekChartUpdate(w, userID, viewDate)
-	a.writeHeaderTotalsUpdate(w, userID, viewDate)
-}
-
-// parseDuration parses simple time formats into time.Duration
-// Supports: "2" (2 hours), "1:30" (1 hour 30 minutes).
-func parseDuration(timeStr string) (time.Duration, error) {
-	timeStr = strings.TrimSpace(timeStr)
-
-	// Handle empty input
-	if timeStr == "" {
-		return 0, errors.New("empty time")
-	}
-
-	// Check for HH:MM format
-	if strings.Contains(timeStr, ":") {
-		parts := strings.Split(timeStr, ":")
-		if len(parts) != 2 {
-			return 0, errors.New("invalid format - use H:MM (e.g., 1:30)")
-		}
-
-		hours, err := strconv.Atoi(parts[0])
-		if err != nil {
-			return 0, errors.New("invalid hours")
-		}
-
-		minutes, err := strconv.Atoi(parts[1])
-		if err != nil {
-			return 0, errors.New("invalid minutes")
-		}
-
-		if minutes >= 60 || hours < 0 || minutes < 0 || hours > 23 {
-			return 0, errors.New("hours must be 0-23, minutes must be 0-59")
-		}
-
-		return time.Duration(hours)*time.Hour + time.Duration(minutes)*time.Minute, nil
-	}
-
-	// Single number = hours (can be decimal)
-	hours, err := strconv.ParseFloat(timeStr, 64)
-	if err != nil {
-		return 0, errors.New("invalid format - use decimal number for hours (e.g., 0.25, 1.5) or H:MM")
-	}
-
-	if hours < 0 || hours > 24 {
-		return 0, errors.New("hours must be between 0 and 24")
-	}
-
-	return time.Duration(hours * float64(time.Hour)), nil
+		return nil, fmt.Errorf("failed to create static sub-filesystem: %w", err)
+	}
+
+	router.PathPrefix("/static/").Handler(http.StripPrefix("/static/", http.FileServer(http.FS(staticSub))))
+
+	// Authentication routes (unprotected)
+	router.HandleFunc("/login", app.handleLoginPage).Methods("GET")
+	router.HandleFunc("/login/start", app.handleLogin).Methods("GET")
+	router.HandleFunc("/callback", app.handleCallback).Methods("GET")
+	router.HandleFunc("/logout", app.handleLogout).Methods("GET", "POST")
+
+	// Application routes behind authentication
+	appRoutes := router.NewRoute().Subrouter()
+	appRoutes.Use(app.auth.AuthMiddleware)
+
+	appRoutes.HandleFunc("/profile", app.handleUserProfile).Methods("GET")
+	appRoutes.HandleFunc("/running-status", app.handleRunningStatus).Methods("GET")
+	appRoutes.HandleFunc("/", app.handleIndex).Methods("GET")
+	appRoutes.HandleFunc("/month/{month:[0-9]{4}-[0-9]{2}}", app.handleMonthView).Methods("GET")
+	appRoutes.HandleFunc("/month/{month:[0-9]{4}-[0-9]{2}}.json", app.handleMonthExport).Methods("GET")
+
+	dayPrefix := "/{date:[0-9]{4}-[0-9]{2}-[0-9]{2}}"
+	appRoutes.HandleFunc(dayPrefix, app.handleDateView).Methods("GET")
+	appRoutes.HandleFunc(dayPrefix+".json", app.handleDateExport).Methods("GET")
+	appRoutes.HandleFunc(dayPrefix+"/add", app.handleAddEntry).Methods("POST")
+	appRoutes.HandleFunc(dayPrefix+"/start-stop/{id}", app.handleStartStop).Methods("POST")
+	appRoutes.HandleFunc(dayPrefix+"/update-timer/{id}", app.handleUpdateTimer).Methods("GET")
+	appRoutes.HandleFunc(dayPrefix+"/edit-time/{id}", app.handleEditTime).Methods("POST")
+	appRoutes.HandleFunc(dayPrefix+"/edit-description/{id}", app.handleEditDescription).Methods("POST")
+	appRoutes.HandleFunc(dayPrefix+"/toggle-billable/{id}", app.handleToggleBillable).Methods("POST")
+	appRoutes.HandleFunc(dayPrefix+"/delete/{id}", app.handleDeleteEntry).Methods("DELETE")
+
+	return router, nil
 }
 
 func main() {
-	// Load .env file
-	if err := godotenv.Load(); err != nil {
+	err := godotenv.Load()
+	if err != nil {
 		log.Printf("Warning: .env file not found, using environment variables: %v", err)
 	}
 
@@ -1750,56 +1528,28 @@ func main() {
 	// Periodically remove expired sessions so the sessions table does not grow unbounded
 	go func() {
 		for {
-			err := app.auth.CleanupExpiredSessions()
+			err := app.auth.CleanupExpiredSessions(context.Background())
 			if err != nil {
 				log.Printf("Error cleaning up expired sessions: %v", err)
 			}
 
-			time.Sleep(time.Hour)
+			time.Sleep(sessionCleanupInterval)
 		}
 	}()
 
-	r := mux.NewRouter()
-
-	// Serve static files (CSS, JS) from embedded filesystem
-	staticSub, err := fs.Sub(staticFS, "static")
+	router, err := newRouter(app)
 	if err != nil {
-		log.Fatal("Failed to create static sub-filesystem:", err)
+		log.Fatal(err)
 	}
 
-	r.PathPrefix("/static/").Handler(http.StripPrefix("/static/", http.FileServer(http.FS(staticSub))))
+	log.Printf("Server starting on :%s with OIDC authentication...", app.config.Port)
+	log.Printf("Redirect URL: %s", app.config.OIDC.RedirectURL)
 
-	// Authentication routes (unprotected)
-	r.HandleFunc("/login", app.handleLoginPage).Methods("GET")
-	r.HandleFunc("/login/start", app.handleLogin).Methods("GET")
-	r.HandleFunc("/callback", app.handleCallback).Methods("GET")
-	r.HandleFunc("/logout", app.handleLogout).Methods("GET", "POST")
+	var server http.Server
 
-	// Main application routes with authentication middleware
-	appRoutes := r.NewRoute().Subrouter()
-	appRoutes.Use(app.auth.AuthMiddleware)
+	server.Addr = ":" + app.config.Port
+	server.Handler = router
+	server.ReadHeaderTimeout = readHeaderTimeout
 
-	// Protected routes
-	appRoutes.HandleFunc("/profile", app.handleUserProfile).Methods("GET")
-	appRoutes.HandleFunc("/running-status", app.handleRunningStatus).Methods("GET")
-
-	// Routes
-	appRoutes.HandleFunc("/", app.handleIndex).Methods("GET")
-	appRoutes.HandleFunc("/month/{month:[0-9]{4}-[0-9]{2}}", app.handleMonthView).Methods("GET")
-	appRoutes.HandleFunc("/month/{month:[0-9]{4}-[0-9]{2}}.json", app.handleMonthExport).Methods("GET")
-	appRoutes.HandleFunc("/{date:[0-9]{4}-[0-9]{2}-[0-9]{2}}", app.handleDateView).Methods("GET")
-	appRoutes.HandleFunc("/{date:[0-9]{4}-[0-9]{2}-[0-9]{2}}.json", app.handleDateExport).Methods("GET")
-	appRoutes.HandleFunc("/{date:[0-9]{4}-[0-9]{2}-[0-9]{2}}/add", app.handleAddEntry).Methods("POST")
-	appRoutes.HandleFunc("/{date:[0-9]{4}-[0-9]{2}-[0-9]{2}}/start-stop/{id}", app.handleStartStop).Methods("POST")
-	appRoutes.HandleFunc("/{date:[0-9]{4}-[0-9]{2}-[0-9]{2}}/update-timer/{id}", app.handleUpdateTimer).Methods("GET")
-	appRoutes.HandleFunc("/{date:[0-9]{4}-[0-9]{2}-[0-9]{2}}/edit-time/{id}", app.handleEditTime).Methods("POST")
-	appRoutes.HandleFunc("/{date:[0-9]{4}-[0-9]{2}-[0-9]{2}}/edit-description/{id}", app.handleEditDescription).Methods("POST")
-	appRoutes.HandleFunc("/{date:[0-9]{4}-[0-9]{2}-[0-9]{2}}/toggle-billable/{id}", app.handleToggleBillable).Methods("POST")
-	appRoutes.HandleFunc("/{date:[0-9]{4}-[0-9]{2}-[0-9]{2}}/delete/{id}", app.handleDeleteEntry).Methods("DELETE")
-
-	port := ":" + app.config.Port
-	fmt.Printf("Server starting on %s with OIDC authentication...\n", port)
-	fmt.Printf("Redirect URL: %s\n", app.config.OIDC.RedirectURL)
-
-	log.Fatal(http.ListenAndServe(port, r))
+	log.Fatal(server.ListenAndServe())
 }
