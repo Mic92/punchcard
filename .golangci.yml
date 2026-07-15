@@ -1,0 +1,12 @@
+version: "2"
+
+linters:
+  # Enable every linter, then opt out of deprecated or conflicting ones.
+  default: all
+  disable:
+    # Deprecated, replaced by wsl_v5.
+    - wsl
+    # Deprecated, depguard covers the same use case.
+    - gomodguard
+    # Requires a project-specific allowlist; without one it flags every import.
+    - depguard
