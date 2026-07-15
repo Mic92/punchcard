@@ -116,6 +116,9 @@ func (a *App) getEntriesForDate(userID int, date time.Time) []TimeEntry {
 		
 		entries = append(entries, entry)
 	}
+	if err := rows.Err(); err != nil {
+		log.Printf("Error iterating entries: %v", err)
+	}
 	
 	return entries
 }
@@ -253,6 +256,10 @@ func (a *App) stopRunningEntries(userID int) ([]TimeEntry, error) {
 		}
 		
 		runningEntries = append(runningEntries, entry)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
 	}
 	rows.Close()
 	
@@ -984,6 +991,9 @@ func (a *App) getMonthEntries(userID int, year int, month time.Month) []TimeEntr
 		}
 		
 		entries = append(entries, entry)
+	}
+	if err := rows.Err(); err != nil {
+		log.Printf("Error iterating month entries: %v", err)
 	}
 	
 	return entries
