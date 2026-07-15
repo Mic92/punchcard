@@ -251,9 +251,14 @@ func (a *App) getUserStats(userID int) (*UserStats, error) {
 		log.Printf("Error getting total entries: %v", err)
 	}
 
-	// Total hours this week (only billable)
+	// Total hours this week (only billable).
+	// Week starts on Monday, matching getWeekStats.
 	now := todayStart()
-	weekStart := now.AddDate(0, 0, -int(now.Weekday()))
+	weekday := int(now.Weekday())
+	if weekday == 0 { // Sunday
+		weekday = 7
+	}
+	weekStart := now.AddDate(0, 0, -(weekday - 1))
 	weekEnd := weekStart.AddDate(0, 0, 7)
 	
 	rows, err := a.db.Query(`
