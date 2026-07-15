@@ -1,5 +1,10 @@
 version: "2"
 
+issues:
+  # Report every finding instead of capping repeated issues.
+  max-issues-per-linter: 0
+  max-same-issues: 0
+
 linters:
   # Enable every linter, then opt out of deprecated or conflicting ones.
   default: all
@@ -10,3 +15,8 @@ linters:
     - gomodguard
     # Requires a project-specific allowlist; without one it flags every import.
     - depguard
+    # JSON tags stay snake_case for Kimai export compatibility.
+    - tagliatelle
+    # Punchcard is intentionally a local-time application: entries are stored
+    # and exported in the server's local time zone, matching Kimai's behavior.
+    - gosmopolitan
