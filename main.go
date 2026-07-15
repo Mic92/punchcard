@@ -645,7 +645,7 @@ func NewApp() *App {
 	tmpl := template.Must(template.New("").Funcs(funcMap).ParseFS(templateFS, "templates/*.html"))
 	
 	// Initialize database
-	db, err := initDatabase()
+	db, err := initDatabase(config.DatabaseURL)
 	if err != nil {
 		log.Fatal("Failed to initialize database:", err)
 	}
@@ -669,8 +669,8 @@ func NewApp() *App {
 	}
 }
 
-func initDatabase() (*sql.DB, error) {
-	db, err := sql.Open("sqlite3", "punchcard.db")
+func initDatabase(databasePath string) (*sql.DB, error) {
+	db, err := sql.Open("sqlite3", databasePath)
 	if err != nil {
 		return nil, err
 	}
