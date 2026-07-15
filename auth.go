@@ -15,6 +15,11 @@ import (
 	"golang.org/x/oauth2"
 )
 
+// contextKey is a private type for context values to avoid collisions
+type contextKey string
+
+const userContextKey contextKey = "user"
+
 // User represents a user in the system
 type User struct {
 	ID          int       `json:"id"`
@@ -276,7 +281,7 @@ func (a *AuthService) AuthMiddleware(next http.Handler) http.Handler {
 		}
 
 		// Add user to request context
-		ctx := context.WithValue(r.Context(), "user", user)
+		ctx := context.WithValue(r.Context(), userContextKey, user)
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})
 }
@@ -302,7 +307,7 @@ func (a *AuthService) redirectToLogin(w http.ResponseWriter, r *http.Request) {
 
 // GetUserFromContext extracts user from request context
 func GetUserFromContext(r *http.Request) *User {
-	if user, ok := r.Context().Value("user").(*User); ok {
+	if user, ok := r.Context().Value(userContextKey).(*User); ok {
 		return user
 	}
 	return nil

@@ -495,7 +495,7 @@ func TestDateExportHTTPHandler(t *testing.T) {
 	// Inject user into context (same as AuthMiddleware does)
 	user := &User{ID: 1, Name: "Test User", Email: "test@example.com"}
 	ctx := req.Context()
-	ctx = context.WithValue(ctx, "user", user)
+	ctx = context.WithValue(ctx, userContextKey, user)
 	req = req.WithContext(ctx)
 
 	rr := httptest.NewRecorder()
