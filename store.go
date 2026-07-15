@@ -1,0 +1,101 @@
+package main
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"time"
+)
+
+// errUserNotFound is returned when no user matches the given OIDC subject.
+var errUserNotFound = errors.New("user not found")
+
+// EntryStore provides time entry persistence.
+type EntryStore interface {
+	ListEntriesForDay(ctx context.Context, userID int, dayStart, dayEnd time.Time) ([]TimeEntry, error)
+	ListEntriesInRange(ctx context.Context, userID int, from, to time.Time) ([]TimeEntry, error)
+	ListEntries(ctx context.Context, userID int) ([]TimeEntry, error)
+	ListRunningEntries(ctx context.Context, userID int) ([]TimeEntry, error)
+	CreateEntry(ctx context.Context, userID int, description string, date, start time.Time) (int, error)
+	UpdateEntry(ctx context.Context, entry TimeEntry) error
+	GetEntry(ctx context.Context, userID, entryID int) (TimeEntry, error)
+	DeleteEntry(ctx context.Context, userID, entryID int) (int64, error)
+	HasRunningEntry(ctx context.Context, userID int) (bool, error)
+	CountEntries(ctx context.Context, userID int) (int, error)
+}
+
+// SessionStore provides login session persistence.
+type SessionStore interface {
+	CreateSession(ctx context.Context, session Session) error
+	GetUserBySession(ctx context.Context, sessionID string, now time.Time) (*User, error)
+	DeleteSession(ctx context.Context, sessionID string) error
+	DeleteExpiredSessions(ctx context.Context, now time.Time) error
+}
+
+// UserStore provides user persistence.
+type UserStore interface {
+	GetUserByOIDCSubject(ctx context.Context, subject string) (*User, error)
+	CreateUser(ctx context.Context, user User) (int, error)
+	UpdateUserLogin(ctx context.Context, user User) error
+}
+
+// Store abstracts the database backend (SQLite or PostgreSQL) behind
+// domain-level operations.
+type Store interface {
+	EntryStore
+	SessionStore
+	UserStore
+}
+
+// toTimeEntry converts raw entry columns shared by both backends into a TimeEntry.
+func toTimeEntry(entryID int64, description, date string, start, end sql.NullInt64,
+	isRunning, billable bool,
+) (TimeEntry, error) {
+	entry := TimeEntry{
+		ID:          int(entryID),
+		Description: description,
+		Date:        time.Time{},
+		StartTime:   time.Time{},
+		EndTime:     time.Time{},
+		IsRunning:   isRunning,
+		Billable:    billable,
+	}
+
+	parsedDate, err := parseDate(date)
+	if err != nil {
+		return TimeEntry{}, err
+	}
+
+	entry.Date = parsedDate
+
+	if start.Valid {
+		entry.StartTime = time.Unix(start.Int64, 0)
+	}
+
+	if end.Valid {
+		entry.EndTime = time.Unix(end.Int64, 0)
+	}
+
+	return entry, nil
+}
+
+// nullUnix converts a time into a nullable unix timestamp; the zero time maps to NULL.
+func nullUnix(value time.Time) sql.NullInt64 {
+	if value.IsZero() {
+		return sql.NullInt64{Int64: 0, Valid: false}
+	}
+
+	return sql.NullInt64{Int64: value.Unix(), Valid: true}
+}
+
+// toUser converts raw user columns shared by both backends into a User.
+func toUser(userID int64, subject, email, name string, createdAt, lastLoginAt time.Time) *User {
+	return &User{
+		ID:          int(userID),
+		OIDCSubject: subject,
+		Email:       email,
+		Name:        name,
+		CreatedAt:   createdAt,
+		LastLoginAt: lastLoginAt,
+	}
+}

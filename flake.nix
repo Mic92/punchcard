@@ -29,7 +29,7 @@
             inherit version;
             src = ./.;
 
-            vendorHash = "sha256-lYIywCIvAwmWK5wYMM8RmeegyMNUCHZN0JrjB3szLxQ=";
+            vendorHash = "sha256-r4OA4wltHIQqIGysmER8Yn/NSKw2MUAK8JZF3ObTf0c=";
 
             meta = with pkgs.lib; {
               description = "A simple time tracking application";
@@ -50,6 +50,7 @@
               go
               gopls
               gotools
+              sqlc
               sqlite
             ];
           };

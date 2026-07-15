@@ -29,19 +29,31 @@ func setupTestApp(t *testing.T) *App {
 		t.Fatalf("failed to open test database: %v", err)
 	}
 
-	err = createTables(t.Context(), database)
+	err = applySchema(t.Context(), database, sqliteSchema)
 	if err != nil {
 		t.Fatalf("failed to create tables: %v", err)
 	}
 
-	_, err = database.ExecContext(t.Context(),
-		`INSERT INTO users (id, oidc_subject, email, name) VALUES (1, 'test-sub', 'test@example.com', 'Test User')`)
+	store := newSQLiteStore(database)
+
+	userID, err := store.CreateUser(t.Context(), User{
+		ID:          0,
+		OIDCSubject: "test-sub",
+		Email:       "test@example.com",
+		Name:        "Test User",
+		CreatedAt:   time.Now(),
+		LastLoginAt: time.Now(),
+	})
 	if err != nil {
 		t.Fatalf("failed to insert test user: %v", err)
 	}
 
+	if userID != 1 {
+		t.Fatalf("expected test user ID 1, got %d", userID)
+	}
+
 	return &App{
-		db:        database,
+		store:     store,
 		templates: nil,
 		auth:      nil,
 		config: Config{
@@ -58,27 +70,33 @@ func setupTestApp(t *testing.T) *App {
 	}
 }
 
-// insertTestEntry inserts a time entry for the test user directly into the database.
-func insertTestEntry(t *testing.T, database *sql.DB, desc string, date string,
+// insertTestEntry inserts a time entry for the test user through the store.
+func insertTestEntry(t *testing.T, store Store, desc string, date string,
 	startTime, endTime time.Time, isRunning, billable bool,
 ) {
 	t.Helper()
 
-	var startUnix, endUnix any
-	if !startTime.IsZero() {
-		startUnix = startTime.Unix()
+	entryDate, err := time.Parse("2006-01-02", date)
+	if err != nil {
+		t.Fatalf("invalid test date %q: %v", date, err)
 	}
 
-	if !endTime.IsZero() {
-		endUnix = endTime.Unix()
-	}
-
-	_, err := database.ExecContext(t.Context(), `
-		INSERT INTO time_entries (user_id, description, date, start_time, end_time, is_running, billable)
-		VALUES (1, ?, ?, ?, ?, ?, ?)
-	`, desc, date, startUnix, endUnix, isRunning, billable)
+	entryID, err := store.CreateEntry(t.Context(), 1, desc, entryDate, startTime)
 	if err != nil {
 		t.Fatalf("failed to insert test entry: %v", err)
+	}
+
+	err = store.UpdateEntry(t.Context(), TimeEntry{
+		ID:          entryID,
+		Description: desc,
+		Date:        entryDate,
+		StartTime:   startTime,
+		EndTime:     endTime,
+		IsRunning:   isRunning,
+		Billable:    billable,
+	})
+	if err != nil {
+		t.Fatalf("failed to update test entry: %v", err)
 	}
 }
 
@@ -159,7 +177,7 @@ func TestExportDateMatchesEntryDate(t *testing.T) {
 	fridayStart := time.Date(2026, 3, 6, 14, 0, 0, 0, time.Local)
 	fridayEnd := time.Date(2026, 3, 6, 15, 30, 0, 0, time.Local)
 
-	insertTestEntry(t, app.db, "Task on Monday", testMonday, fridayStart, fridayEnd, false, true)
+	insertTestEntry(t, app.store, "Task on Monday", testMonday, fridayStart, fridayEnd, false, true)
 
 	// Fetch entries via getEntriesForDate (the same path the export uses)
 	entryDate := time.Date(2026, 3, 2, 0, 0, 0, 0, time.Local)
@@ -195,7 +213,7 @@ func TestExportMidnightCrossingEntry(t *testing.T) {
 	start := time.Date(2026, 3, 10, 23, 30, 0, 0, time.Local)
 	end := time.Date(2026, 3, 11, 0, 30, 0, 0, time.Local)
 
-	insertTestEntry(t, app.db, "Late night work", "2026-03-10", start, end, false, true)
+	insertTestEntry(t, app.store, "Late night work", "2026-03-10", start, end, false, true)
 
 	entryDate := time.Date(2026, 3, 10, 0, 0, 0, 0, time.Local)
 
@@ -235,7 +253,7 @@ func TestExportEditedEntryPreservesDate(t *testing.T) {
 
 	entry.EndTime = time.Now()
 
-	err = app.updateEntry(ctx, entry)
+	err = app.store.UpdateEntry(ctx, entry)
 	if err != nil {
 		t.Fatalf("failed to stop entry: %v", err)
 	}
@@ -247,13 +265,13 @@ func TestExportEditedEntryPreservesDate(t *testing.T) {
 	entry.StartTime = editEndTime.Add(-duration)
 	entry.EndTime = editEndTime
 
-	err = app.updateEntry(ctx, entry)
+	err = app.store.UpdateEntry(ctx, entry)
 	if err != nil {
 		t.Fatalf("failed to update entry: %v", err)
 	}
 
 	// Re-fetch and export
-	updated, err := app.getEntryByID(ctx, 1, entry.ID)
+	updated, err := app.store.GetEntry(ctx, 1, entry.ID)
 	if err != nil {
 		t.Fatalf("failed to get entry: %v", err)
 	}
@@ -275,11 +293,11 @@ func TestExportKimaiJSONStructure(t *testing.T) {
 	// Insert entries across multiple days
 	monStart := time.Date(2026, 3, 2, 9, 0, 0, 0, time.Local)
 	monEnd := time.Date(2026, 3, 2, 10, 30, 0, 0, time.Local)
-	insertTestEntry(t, app.db, "Monday task", testMonday, monStart, monEnd, false, true)
+	insertTestEntry(t, app.store, "Monday task", testMonday, monStart, monEnd, false, true)
 
 	tueStart := time.Date(2026, 3, 3, 14, 0, 0, 0, time.Local)
 	tueEnd := time.Date(2026, 3, 3, 16, 15, 0, 0, time.Local)
-	insertTestEntry(t, app.db, "Tuesday task", "2026-03-03", tueStart, tueEnd, false, false)
+	insertTestEntry(t, app.store, "Tuesday task", "2026-03-03", tueStart, tueEnd, false, false)
 
 	// Fetch month entries the same way export does
 	entries := app.getMonthEntries(t.Context(), 1, 2026, time.March)
@@ -332,7 +350,7 @@ func TestExportRunningEntryHasNoEnd(t *testing.T) {
 	app := setupTestApp(t)
 
 	start := time.Date(2026, 3, 5, 10, 0, 0, 0, time.Local)
-	insertTestEntry(t, app.db, "Running task", "2026-03-05", start, time.Time{}, true, true)
+	insertTestEntry(t, app.store, "Running task", "2026-03-05", start, time.Time{}, true, true)
 
 	entries := app.getMonthEntries(t.Context(), 1, 2026, time.March)
 	if len(entries) != 1 {
@@ -420,7 +438,7 @@ func TestExportCompatibleWithKimaiSchema(t *testing.T) {
 
 	start := time.Date(2026, 3, 10, 10, 0, 0, 0, time.Local)
 	end := time.Date(2026, 3, 10, 12, 30, 0, 0, time.Local)
-	insertTestEntry(t, app.db, "Test entry", "2026-03-10", start, end, false, true)
+	insertTestEntry(t, app.store, "Test entry", "2026-03-10", start, end, false, true)
 
 	entries := app.getMonthEntries(t.Context(), 1, 2026, time.March)
 	if len(entries) != 1 {
@@ -472,7 +490,7 @@ func TestDateExportHTTPHandler(t *testing.T) {
 
 	start := time.Date(2026, 3, 2, 9, 0, 0, 0, time.Local)
 	end := time.Date(2026, 3, 2, 11, 0, 0, 0, time.Local)
-	insertTestEntry(t, app.db, "Handler test", testMonday, start, end, false, true)
+	insertTestEntry(t, app.store, "Handler test", testMonday, start, end, false, true)
 
 	// Build a request with the user injected into the context, as AuthMiddleware does
 	user := &User{

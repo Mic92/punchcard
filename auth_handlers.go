@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"database/sql"
 	"log"
 	"net/http"
 	"net/url"
@@ -260,12 +259,12 @@ func (a *App) getUserStats(ctx context.Context, userID int) *UserStats {
 		TotalHoursAllTime:   0,
 	}
 
-	err := a.db.QueryRowContext(ctx, `
-		SELECT COUNT(*) FROM time_entries WHERE user_id = ?
-	`, userID).Scan(&stats.TotalEntries)
+	totalEntries, err := a.store.CountEntries(ctx, userID)
 	if err != nil {
 		log.Printf("Error getting total entries: %v", err)
 	}
+
+	stats.TotalEntries = totalEntries
 
 	// Week starts on Monday, matching getWeekStats.
 	now := todayStart()
@@ -290,80 +289,30 @@ func (a *App) getUserStats(ctx context.Context, userID int) *UserStats {
 // sumBillableHours sums the billable hours of a user's entries. When from and
 // to are non-nil, only entries with a date in [from, to) are counted.
 func (a *App) sumBillableHours(ctx context.Context, userID int, fromDate, toDate *time.Time) float64 {
-	query := `
-		SELECT start_time, end_time, is_running, billable
-		FROM time_entries
-		WHERE user_id = ?`
-	args := []any{userID}
+	var (
+		entries []TimeEntry
+		err     error
+	)
 
 	if fromDate != nil && toDate != nil {
-		query += " AND date >= ? AND date < ?"
-
-		args = append(args, fromDate.Format(dateFormat), toDate.Format(dateFormat))
+		entries, err = a.store.ListEntriesInRange(ctx, userID, *fromDate, *toDate)
+	} else {
+		entries, err = a.store.ListEntries(ctx, userID)
 	}
 
-	rows, err := a.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		log.Printf("Error querying billable hours: %v", err)
 
 		return 0
 	}
-	defer func() {
-		closeErr := rows.Close()
-		if closeErr != nil {
-			log.Printf("Error closing rows: %v", closeErr)
-		}
-	}()
 
 	var total float64
 
-	for rows.Next() {
-		total += billableRowHours(rows)
-	}
-
-	rowsErr := rows.Err()
-	if rowsErr != nil {
-		log.Printf("Error iterating billable hours: %v", rowsErr)
+	for _, entry := range entries {
+		if entry.Billable {
+			total += entry.Duration().Hours()
+		}
 	}
 
 	return total
-}
-
-// billableRowHours scans one row of billable-hours data and returns its
-// duration in hours; non-billable or unreadable rows count as zero.
-func billableRowHours(rows *sql.Rows) float64 {
-	var (
-		startTime, endTime  sql.NullInt64
-		isRunning, billable bool
-	)
-
-	err := rows.Scan(&startTime, &endTime, &isRunning, &billable)
-	if err != nil {
-		log.Printf("Error scanning entry: %v", err)
-
-		return 0
-	}
-
-	if !billable {
-		return 0
-	}
-
-	entry := TimeEntry{
-		ID:          0,
-		Description: "",
-		Date:        time.Time{},
-		StartTime:   time.Time{},
-		EndTime:     time.Time{},
-		IsRunning:   isRunning,
-		Billable:    billable,
-	}
-	if startTime.Valid {
-		entry.StartTime = time.Unix(startTime.Int64, 0)
-	}
-
-	if endTime.Valid {
-		entry.EndTime = time.Unix(endTime.Int64, 0)
-	}
-
-	return entry.Duration().Hours()
 }

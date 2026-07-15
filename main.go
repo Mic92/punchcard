@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/gorilla/mux"
+	_ "github.com/jackc/pgx/v5/stdlib"
 	"github.com/joho/godotenv"
 	_ "github.com/mattn/go-sqlite3"
 )
@@ -28,6 +29,12 @@ var templateFS embed.FS
 
 //go:embed static/*
 var staticFS embed.FS
+
+//go:embed db/sqlite/schema.sql
+var sqliteSchema string
+
+//go:embed db/postgres/schema.sql
+var postgresSchema string
 
 const (
 	daysPerWeek      = 7
@@ -254,7 +261,7 @@ func parseClockDuration(timeStr string) (time.Duration, error) {
 
 // App bundles the database, templates, auth service, and configuration.
 type App struct {
-	db        *sql.DB
+	store     Store
 	templates *template.Template
 	auth      *AuthService
 	config    Config
@@ -265,7 +272,7 @@ func NewApp() *App {
 	config := LoadConfig()
 	tmpl := template.Must(template.New("").Funcs(templateFuncs()).ParseFS(templateFS, "templates/*.html"))
 
-	database, err := initDatabase(context.Background(), config.DatabaseURL)
+	store, err := initDatabase(context.Background(), config.DatabaseURL)
 	if err != nil {
 		log.Fatal("Failed to initialize database:", err)
 	}
@@ -275,7 +282,7 @@ func NewApp() *App {
 		log.Fatal("OIDC configuration required:", err)
 	}
 
-	authService, err := NewAuthService(database, config.OIDC)
+	authService, err := NewAuthService(store, config.OIDC)
 	if err != nil {
 		log.Fatal("Failed to initialize auth service:", err)
 	}
@@ -283,7 +290,7 @@ func NewApp() *App {
 	log.Printf("OIDC authentication enabled with issuer: %s", config.OIDC.IssuerURL)
 
 	return &App{
-		db:        database,
+		store:     store,
 		templates: tmpl,
 		auth:      authService,
 		config:    config,
@@ -294,118 +301,41 @@ func (a *App) getEntriesForDate(ctx context.Context, userID int, date time.Time)
 	dayStart := time.Date(date.Year(), date.Month(), date.Day(), 0, 0, 0, 0, date.Location())
 	dayEnd := dayStart.AddDate(0, 0, 1)
 
-	query := `
-		SELECT id, description, date, start_time, end_time, is_running, billable 
-		FROM time_entries 
-		WHERE user_id = ? AND date >= ? AND date < ?
-		ORDER BY start_time DESC
-	`
+	entries, err := a.store.ListEntriesForDay(ctx, userID, dayStart, dayEnd)
+	if err != nil {
+		log.Printf("Error querying entries: %v", err)
 
-	return a.queryEntries(ctx, query, userID, dayStart.Format(dateFormat), dayEnd.Format(dateFormat))
+		return []TimeEntry{}
+	}
+
+	return entries
 }
 
 func (a *App) getMonthEntries(ctx context.Context, userID int, year int, month time.Month) []TimeEntry {
 	firstDay := time.Date(year, month, 1, 0, 0, 0, 0, time.Now().Location())
 	nextMonth := firstDay.AddDate(0, 1, 0)
 
-	query := `
-		SELECT id, description, date, start_time, end_time, is_running, billable 
-		FROM time_entries 
-		WHERE user_id = ? AND date >= ? AND date < ?
-		ORDER BY start_time ASC
-	`
-
-	return a.queryEntries(ctx, query, userID, firstDay.Format(dateFormat), nextMonth.Format(dateFormat))
-}
-
-// queryEntries runs a query returning time entry rows and scans them,
-// skipping rows that fail to scan.
-func (a *App) queryEntries(ctx context.Context, query string, args ...any) []TimeEntry {
-	rows, err := a.db.QueryContext(ctx, query, args...)
+	entries, err := a.store.ListEntriesInRange(ctx, userID, firstDay, nextMonth)
 	if err != nil {
 		log.Printf("Error querying entries: %v", err)
 
 		return []TimeEntry{}
 	}
-	defer func() {
-		closeErr := rows.Close()
-		if closeErr != nil {
-			log.Printf("Error closing rows: %v", closeErr)
-		}
-	}()
-
-	var entries []TimeEntry
-
-	for rows.Next() {
-		entry, err := scanTimeEntry(rows)
-		if err != nil {
-			log.Printf("Error scanning entry: %v", err)
-
-			continue
-		}
-
-		entries = append(entries, entry)
-	}
-
-	rowsErr := rows.Err()
-	if rowsErr != nil {
-		log.Printf("Error iterating entries: %v", rowsErr)
-	}
 
 	return entries
 }
 
-// scanTimeEntry scans one row of the time_entries table.
-func scanTimeEntry(rows *sql.Rows) (TimeEntry, error) {
-	var (
-		entry                      TimeEntry
-		dateStr                    string
-		startTimeUnix, endTimeUnix sql.NullInt64
-	)
+func (a *App) createEntry(ctx context.Context, userID int, description string, date time.Time) (TimeEntry, error) {
+	now := time.Now()
 
-	err := rows.Scan(&entry.ID, &entry.Description, &dateStr,
-		&startTimeUnix, &endTimeUnix, &entry.IsRunning, &entry.Billable)
-	if err != nil {
-		return TimeEntry{}, fmt.Errorf("failed to scan entry: %w", err)
-	}
-
-	entry.Date, err = parseDate(dateStr)
+	// New entries start running and billable.
+	newID, err := a.store.CreateEntry(ctx, userID, description, date, now)
 	if err != nil {
 		return TimeEntry{}, err
 	}
 
-	if startTimeUnix.Valid {
-		entry.StartTime = time.Unix(startTimeUnix.Int64, 0)
-	}
-
-	if endTimeUnix.Valid {
-		entry.EndTime = time.Unix(endTimeUnix.Int64, 0)
-	}
-
-	return entry, nil
-}
-
-func (a *App) createEntry(ctx context.Context, userID int, description string, date time.Time) (TimeEntry, error) {
-	query := `
-		INSERT INTO time_entries (user_id, description, date, start_time, is_running, billable)
-		VALUES (?, ?, ?, ?, ?, ?)
-	`
-
-	now := time.Now()
-
-	// New entries start running and billable.
-	result, err := a.db.ExecContext(ctx, query, userID, description, date.Format(dateFormat), now.Unix(), true, true)
-	if err != nil {
-		return TimeEntry{}, fmt.Errorf("failed to insert entry: %w", err)
-	}
-
-	newID, err := result.LastInsertId()
-	if err != nil {
-		return TimeEntry{}, fmt.Errorf("failed to get inserted entry ID: %w", err)
-	}
-
 	return TimeEntry{
-		ID:          int(newID),
+		ID:          newID,
 		Description: description,
 		Date:        date,
 		StartTime:   now,
@@ -415,78 +345,13 @@ func (a *App) createEntry(ctx context.Context, userID int, description string, d
 	}, nil
 }
 
-func (a *App) updateEntry(ctx context.Context, entry TimeEntry) error {
-	query := `
-		UPDATE time_entries 
-		SET description = ?, start_time = ?, end_time = ?, is_running = ?, billable = ?
-		WHERE id = ?
-	`
-
-	var startTime, endTime any
-	if !entry.StartTime.IsZero() {
-		startTime = entry.StartTime.Unix()
-	}
-
-	if !entry.EndTime.IsZero() {
-		endTime = entry.EndTime.Unix()
-	}
-
-	_, err := a.db.ExecContext(ctx, query,
-		entry.Description, startTime, endTime, entry.IsRunning, entry.Billable, entry.ID)
-	if err != nil {
-		return fmt.Errorf("failed to update entry: %w", err)
-	}
-
-	return nil
-}
-
-func (a *App) getEntryByID(ctx context.Context, userID, entryID int) (TimeEntry, error) {
-	query := `
-		SELECT id, description, date, start_time, end_time, is_running, billable 
-		FROM time_entries 
-		WHERE id = ? AND user_id = ?
-	`
-
-	var (
-		entry                      TimeEntry
-		dateStr                    string
-		startTimeUnix, endTimeUnix sql.NullInt64
-	)
-
-	err := a.db.QueryRowContext(ctx, query, entryID, userID).Scan(&entry.ID, &entry.Description, &dateStr,
-		&startTimeUnix, &endTimeUnix, &entry.IsRunning, &entry.Billable)
-	if err != nil {
-		return TimeEntry{}, fmt.Errorf("failed to look up entry: %w", err)
-	}
-
-	entry.Date, err = parseDate(dateStr)
-	if err != nil {
-		return TimeEntry{}, err
-	}
-
-	if startTimeUnix.Valid {
-		entry.StartTime = time.Unix(startTimeUnix.Int64, 0)
-	}
-
-	if endTimeUnix.Valid {
-		entry.EndTime = time.Unix(endTimeUnix.Int64, 0)
-	}
-
-	return entry, nil
-}
-
 func (a *App) deleteEntry(ctx context.Context, userID, entryID int) error {
-	result, err := a.db.ExecContext(ctx, `DELETE FROM time_entries WHERE id = ? AND user_id = ?`, entryID, userID)
+	deleted, err := a.store.DeleteEntry(ctx, userID, entryID)
 	if err != nil {
-		return fmt.Errorf("failed to delete entry: %w", err)
+		return err
 	}
 
-	rowsAffected, err := result.RowsAffected()
-	if err != nil {
-		return fmt.Errorf("failed to check deleted rows: %w", err)
-	}
-
-	if rowsAffected == 0 {
+	if deleted == 0 {
 		return errEntryNotFound
 	}
 
@@ -494,13 +359,12 @@ func (a *App) deleteEntry(ctx context.Context, userID, entryID int) error {
 }
 
 func (a *App) stopRunningEntries(ctx context.Context, userID int) []TimeEntry {
-	// Collect all running entries first, then update them with the rows cursor closed.
-	query := `
-		SELECT id, description, date, start_time, end_time, is_running, billable 
-		FROM time_entries 
-		WHERE user_id = ? AND is_running = true
-	`
-	runningEntries := a.queryEntries(ctx, query, userID)
+	runningEntries, err := a.store.ListRunningEntries(ctx, userID)
+	if err != nil {
+		log.Printf("Error querying running entries: %v", err)
+
+		return nil
+	}
 
 	var stoppedEntries []TimeEntry
 
@@ -510,7 +374,7 @@ func (a *App) stopRunningEntries(ctx context.Context, userID int) []TimeEntry {
 		entry.IsRunning = false
 		entry.EndTime = now
 
-		err := a.updateEntry(ctx, entry)
+		err := a.store.UpdateEntry(ctx, entry)
 		if err != nil {
 			log.Printf("Error stopping entry: %v", err)
 
@@ -523,26 +387,10 @@ func (a *App) stopRunningEntries(ctx context.Context, userID int) []TimeEntry {
 	return stoppedEntries
 }
 
-func (a *App) hasRunningEntry(ctx context.Context, userID int) (bool, error) {
-	var exists int
-
-	err := a.db.QueryRowContext(ctx,
-		`SELECT 1 FROM time_entries WHERE user_id = ? AND is_running = true LIMIT 1`, userID).Scan(&exists)
-	if errors.Is(err, sql.ErrNoRows) {
-		return false, nil
-	}
-
-	if err != nil {
-		return false, fmt.Errorf("failed to check running entries: %w", err)
-	}
-
-	return true, nil
-}
-
 // toggleEntry starts or stops the given entry. When starting, all other
 // running entries of the user are stopped and returned.
 func (a *App) toggleEntry(ctx context.Context, userID, entryID int) (TimeEntry, []TimeEntry, error) {
-	entry, err := a.getEntryByID(ctx, userID, entryID)
+	entry, err := a.store.GetEntry(ctx, userID, entryID)
 	if err != nil {
 		return TimeEntry{}, nil, err
 	}
@@ -567,7 +415,7 @@ func (a *App) toggleEntry(ctx context.Context, userID, entryID int) (TimeEntry, 
 		entry.EndTime = time.Time{}
 	}
 
-	err = a.updateEntry(ctx, entry)
+	err = a.store.UpdateEntry(ctx, entry)
 	if err != nil {
 		return TimeEntry{}, nil, err
 	}
@@ -757,6 +605,7 @@ func (a *App) getMonthStats(ctx context.Context, userID int, year int, month tim
 
 // writeString writes s to the response, logging write failures.
 func writeString(writer http.ResponseWriter, s string) {
+	//nolint:gosec // G705: callers only pass fixed HTML fragments, no user input.
 	_, err := io.WriteString(writer, s)
 	if err != nil {
 		log.Printf("Error writing response: %v", err)
@@ -1157,7 +1006,7 @@ func (a *App) handleRunningStatus(writer http.ResponseWriter, req *http.Request)
 		return
 	}
 
-	running, err := a.hasRunningEntry(req.Context(), user.ID)
+	running, err := a.store.HasRunningEntry(req.Context(), user.ID)
 	if err != nil {
 		log.Printf("Error checking running status: %v", err)
 		http.Error(writer, "Internal server error", http.StatusInternalServerError)
@@ -1185,7 +1034,7 @@ func (a *App) handleUpdateTimer(writer http.ResponseWriter, req *http.Request) {
 		return
 	}
 
-	entry, err := a.getEntryByID(req.Context(), user.ID, entryID)
+	entry, err := a.store.GetEntry(req.Context(), user.ID, entryID)
 	if err != nil {
 		http.Error(writer, "Entry not found", http.StatusNotFound)
 
@@ -1222,7 +1071,7 @@ func (a *App) handleEditTime(writer http.ResponseWriter, req *http.Request) {
 
 	ctx := req.Context()
 
-	entry, err := a.getEntryByID(ctx, user.ID, entryID)
+	entry, err := a.store.GetEntry(ctx, user.ID, entryID)
 	if err != nil {
 		http.Error(writer, "Entry not found", http.StatusNotFound)
 
@@ -1241,7 +1090,7 @@ func (a *App) handleEditTime(writer http.ResponseWriter, req *http.Request) {
 	entry.StartTime = endTime.Add(-duration)
 	entry.EndTime = endTime
 
-	err = a.updateEntry(ctx, entry)
+	err = a.store.UpdateEntry(ctx, entry)
 	if err != nil {
 		log.Printf("Error updating entry: %v", err)
 		http.Error(writer, "Internal server error", http.StatusInternalServerError)
@@ -1272,7 +1121,7 @@ func (a *App) handleEditDescription(writer http.ResponseWriter, req *http.Reques
 
 	ctx := req.Context()
 
-	entry, err := a.getEntryByID(ctx, user.ID, entryID)
+	entry, err := a.store.GetEntry(ctx, user.ID, entryID)
 	if err != nil {
 		http.Error(writer, "Entry not found", http.StatusNotFound)
 
@@ -1281,7 +1130,7 @@ func (a *App) handleEditDescription(writer http.ResponseWriter, req *http.Reques
 
 	entry.Description = description
 
-	err = a.updateEntry(ctx, entry)
+	err = a.store.UpdateEntry(ctx, entry)
 	if err != nil {
 		log.Printf("Error updating entry: %v", err)
 		http.Error(writer, "Internal server error", http.StatusInternalServerError)
@@ -1311,7 +1160,7 @@ func (a *App) handleToggleBillable(writer http.ResponseWriter, req *http.Request
 
 	ctx := req.Context()
 
-	entry, err := a.getEntryByID(ctx, user.ID, entryID)
+	entry, err := a.store.GetEntry(ctx, user.ID, entryID)
 	if err != nil {
 		http.Error(writer, "Entry not found", http.StatusNotFound)
 
@@ -1320,7 +1169,7 @@ func (a *App) handleToggleBillable(writer http.ResponseWriter, req *http.Request
 
 	entry.Billable = !entry.Billable
 
-	err = a.updateEntry(ctx, entry)
+	err = a.store.UpdateEntry(ctx, entry)
 	if err != nil {
 		log.Printf("Error updating entry: %v", err)
 		http.Error(writer, "Internal server error", http.StatusInternalServerError)
@@ -1407,13 +1256,35 @@ func templateFuncs() template.FuncMap {
 	}
 }
 
-func initDatabase(ctx context.Context, databasePath string) (*sql.DB, error) {
-	database, err := sql.Open("sqlite3", databasePath)
+// initDatabase opens the configured backend (PostgreSQL when DATABASE_URL is
+// a postgres:// URL, SQLite otherwise), applies the schema, and returns a Store.
+//
+//nolint:ireturn // The whole point is to select a Store implementation at runtime.
+func initDatabase(ctx context.Context, databaseURL string) (Store, error) {
+	if strings.HasPrefix(databaseURL, "postgres://") || strings.HasPrefix(databaseURL, "postgresql://") {
+		database, err := openDatabase(ctx, "pgx", databaseURL, postgresSchema)
+		if err != nil {
+			return nil, err
+		}
+
+		return newPostgresStore(database), nil
+	}
+
+	database, err := openDatabase(ctx, "sqlite3", databaseURL, sqliteSchema)
+	if err != nil {
+		return nil, err
+	}
+
+	return newSQLiteStore(database), nil
+}
+
+func openDatabase(ctx context.Context, driver, dataSource, schema string) (*sql.DB, error) {
+	database, err := sql.Open(driver, dataSource)
 	if err != nil {
 		return nil, fmt.Errorf("failed to open database: %w", err)
 	}
 
-	err = createTables(ctx, database)
+	err = applySchema(ctx, database, schema)
 	if err != nil {
 		return nil, err
 	}
@@ -1421,55 +1292,18 @@ func initDatabase(ctx context.Context, databasePath string) (*sql.DB, error) {
 	return database, nil
 }
 
-func createTables(ctx context.Context, database *sql.DB) error {
-	schema := `
-	-- Users table for storing OIDC user information
-	CREATE TABLE IF NOT EXISTS users (
-		id INTEGER PRIMARY KEY AUTOINCREMENT,
-		oidc_subject TEXT UNIQUE NOT NULL,
-		email TEXT NOT NULL,
-		name TEXT NOT NULL,  -- Username (preferred_username or name claim)
-		created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-		last_login_at DATETIME DEFAULT CURRENT_TIMESTAMP
-	);
-	
-	-- Sessions table for managing user sessions
-	CREATE TABLE IF NOT EXISTS sessions (
-		id TEXT PRIMARY KEY,
-		user_id INTEGER NOT NULL,
-		expires_at DATETIME NOT NULL,
-		created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-		FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
-	);
-	
-	-- Time entries table with user ownership
-	CREATE TABLE IF NOT EXISTS time_entries (
-		id INTEGER PRIMARY KEY AUTOINCREMENT,
-		user_id INTEGER NOT NULL,
-		description TEXT NOT NULL,
-		date DATE NOT NULL,
-		start_time INTEGER,
-		end_time INTEGER,
-		is_running BOOLEAN DEFAULT FALSE,
-		billable BOOLEAN DEFAULT TRUE,
-		created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-		FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
-	);
-	
-	-- Create indexes for better performance
-	CREATE INDEX IF NOT EXISTS idx_users_oidc_subject ON users(oidc_subject);
-	CREATE INDEX IF NOT EXISTS idx_users_email ON users(email);
-	CREATE INDEX IF NOT EXISTS idx_sessions_user_id ON sessions(user_id);
-	CREATE INDEX IF NOT EXISTS idx_sessions_expires_at ON sessions(expires_at);
-	CREATE INDEX IF NOT EXISTS idx_time_entries_user_id ON time_entries(user_id);
-	CREATE INDEX IF NOT EXISTS idx_time_entries_user_date ON time_entries(user_id, date);
-	CREATE INDEX IF NOT EXISTS idx_time_entries_date ON time_entries(date);
-	CREATE INDEX IF NOT EXISTS idx_time_entries_running ON time_entries(is_running);
-	`
+// applySchema executes the schema statement by statement so it works with
+// drivers that reject multiple statements per Exec call.
+func applySchema(ctx context.Context, database *sql.DB, schema string) error {
+	for statement := range strings.SplitSeq(schema, ";") {
+		if strings.TrimSpace(statement) == "" {
+			continue
+		}
 
-	_, err := database.ExecContext(ctx, schema)
-	if err != nil {
-		return fmt.Errorf("failed to create tables: %w", err)
+		_, err := database.ExecContext(ctx, statement)
+		if err != nil {
+			return fmt.Errorf("failed to apply schema: %w", err)
+		}
 	}
 
 	return nil

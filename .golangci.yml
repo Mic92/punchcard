@@ -20,3 +20,16 @@ linters:
     # Punchcard is intentionally a local-time application: entries are stored
     # and exported in the server's local time zone, matching Kimai's behavior.
     - gosmopolitan
+  settings:
+    wrapcheck:
+      # Store implementations already wrap driver errors with context; the
+      # thin App/AuthService pass-throughs would only add noise.
+      ignore-interface-regexps:
+        - ^main\.(Entry|Session|User)?Store$
+  exclusions:
+    rules:
+      # store_postgres.go is generated from store_sqlite.go, so dupl sees a
+      # full copy of this file.
+      - path: store_sqlite\.go
+        linters:
+          - dupl

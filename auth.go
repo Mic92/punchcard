@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"crypto/rand"
-	"database/sql"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -61,14 +60,14 @@ type OIDCConfig struct {
 
 // AuthService handles authentication operations.
 type AuthService struct {
-	db       *sql.DB
+	store    Store
 	config   OIDCConfig
 	provider *oidc.Provider
 	oauth2   oauth2.Config
 }
 
 // NewAuthService creates a new authentication service.
-func NewAuthService(database *sql.DB, config OIDCConfig) (*AuthService, error) {
+func NewAuthService(store Store, config OIDCConfig) (*AuthService, error) {
 	ctx := context.Background()
 
 	provider, err := oidc.NewProvider(ctx, config.IssuerURL)
@@ -85,7 +84,7 @@ func NewAuthService(database *sql.DB, config OIDCConfig) (*AuthService, error) {
 	}
 
 	return &AuthService{
-		db:       database,
+		store:    store,
 		config:   config,
 		provider: provider,
 		oauth2:   oauth2Config,
@@ -174,67 +173,34 @@ func (a *AuthService) CreateSession(ctx context.Context, userID int) (*Session, 
 		return nil, err
 	}
 
-	expiresAt := time.Now().Add(sessionLifetime)
-	now := time.Now()
-
-	_, err = a.db.ExecContext(ctx, `
-		INSERT INTO sessions (id, user_id, expires_at, created_at)
-		VALUES (?, ?, ?, ?)
-	`, sessionID, userID, expiresAt, now)
-	if err != nil {
-		return nil, fmt.Errorf("failed to insert session: %w", err)
-	}
-
-	return &Session{
+	session := Session{
 		ID:        sessionID,
 		UserID:    userID,
-		ExpiresAt: expiresAt,
-		CreatedAt: now,
-	}, nil
+		ExpiresAt: time.Now().Add(sessionLifetime),
+		CreatedAt: time.Now(),
+	}
+
+	err = a.store.CreateSession(ctx, session)
+	if err != nil {
+		return nil, err
+	}
+
+	return &session, nil
 }
 
 // GetUserFromSession retrieves user by session ID.
 func (a *AuthService) GetUserFromSession(ctx context.Context, sessionID string) (*User, error) {
-	var (
-		user    User
-		session Session
-	)
-
-	err := a.db.QueryRowContext(ctx, `
-		SELECT s.id, s.user_id, s.expires_at, s.created_at,
-		       u.id, u.oidc_subject, u.email, u.name, u.created_at, u.last_login_at
-		FROM sessions s
-		JOIN users u ON s.user_id = u.id
-		WHERE s.id = ? AND s.expires_at > ?
-	`, sessionID, time.Now()).Scan(
-		&session.ID, &session.UserID, &session.ExpiresAt, &session.CreatedAt,
-		&user.ID, &user.OIDCSubject, &user.Email, &user.Name, &user.CreatedAt, &user.LastLoginAt,
-	)
-	if err != nil {
-		return nil, fmt.Errorf("failed to look up session: %w", err)
-	}
-
-	return &user, nil
+	return a.store.GetUserBySession(ctx, sessionID, time.Now())
 }
 
 // DeleteSession deletes a session (logout).
 func (a *AuthService) DeleteSession(ctx context.Context, sessionID string) error {
-	_, err := a.db.ExecContext(ctx, "DELETE FROM sessions WHERE id = ?", sessionID)
-	if err != nil {
-		return fmt.Errorf("failed to delete session: %w", err)
-	}
-
-	return nil
+	return a.store.DeleteSession(ctx, sessionID)
 }
 
 // CleanupExpiredSessions removes expired sessions.
 func (a *AuthService) CleanupExpiredSessions(ctx context.Context) error {
-	_, err := a.db.ExecContext(ctx, "DELETE FROM sessions WHERE expires_at < ?", time.Now())
-	if err != nil {
-		return fmt.Errorf("failed to delete expired sessions: %w", err)
-	}
-
-	return nil
+	return a.store.DeleteExpiredSessions(ctx, time.Now())
 }
 
 // AuthMiddleware provides authentication middleware.
@@ -276,57 +242,40 @@ func (a *AuthService) SecureCookies() bool {
 
 // createOrUpdateUser creates a new user or updates existing one.
 func (a *AuthService) createOrUpdateUser(ctx context.Context, subject, email, username string) (*User, error) {
-	var user User
-
-	err := a.db.QueryRowContext(ctx, `
-		SELECT id, oidc_subject, email, name, created_at, last_login_at 
-		FROM users WHERE oidc_subject = ?
-	`, subject).Scan(&user.ID, &user.OIDCSubject, &user.Email, &user.Name, &user.CreatedAt, &user.LastLoginAt)
+	user, err := a.store.GetUserByOIDCSubject(ctx, subject)
+	now := time.Now()
 
 	switch {
-	case errors.Is(err, sql.ErrNoRows):
-		now := time.Now()
-
-		result, err := a.db.ExecContext(ctx, `
-			INSERT INTO users (oidc_subject, email, name, created_at, last_login_at)
-			VALUES (?, ?, ?, ?, ?)
-		`, subject, email, username, now, now)
-		if err != nil {
-			return nil, fmt.Errorf("failed to insert user: %w", err)
-		}
-
-		newID, err := result.LastInsertId()
-		if err != nil {
-			return nil, fmt.Errorf("failed to get inserted user ID: %w", err)
-		}
-
-		user = User{
-			ID:          int(newID),
+	case errors.Is(err, errUserNotFound):
+		newUser := User{
+			ID:          0,
 			OIDCSubject: subject,
 			Email:       email,
 			Name:        username,
 			CreatedAt:   now,
 			LastLoginAt: now,
 		}
-	case err != nil:
-		return nil, fmt.Errorf("failed to look up user: %w", err)
-	default:
-		now := time.Now()
 
-		_, err = a.db.ExecContext(ctx, `
-			UPDATE users SET email = ?, name = ?, last_login_at = ?
-			WHERE id = ?
-		`, email, username, now, user.ID)
+		newUser.ID, err = a.store.CreateUser(ctx, newUser)
 		if err != nil {
-			return nil, fmt.Errorf("failed to update user: %w", err)
+			return nil, err
 		}
 
+		return &newUser, nil
+	case err != nil:
+		return nil, err
+	default:
 		user.Email = email
 		user.Name = username
 		user.LastLoginAt = now
-	}
 
-	return &user, nil
+		err = a.store.UpdateUserLogin(ctx, *user)
+		if err != nil {
+			return nil, err
+		}
+
+		return user, nil
+	}
 }
 
 // redirectToLogin redirects user to login page.

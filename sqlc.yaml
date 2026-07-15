@@ -1,0 +1,19 @@
+version: "2"
+sql:
+  - engine: "sqlite"
+    schema: "db/sqlite/schema.sql"
+    queries: "db/queries.sql"
+    gen:
+      go:
+        package: "sqlitedb"
+        out: "internal/sqlitedb"
+        emit_empty_slices: true
+  - engine: "postgresql"
+    schema: "db/postgres/schema.sql"
+    queries: "db/postgres/queries.sql"
+    gen:
+      go:
+        package: "pgdb"
+        out: "internal/pgdb"
+        sql_package: "database/sql"
+        emit_empty_slices: true
