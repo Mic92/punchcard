@@ -1582,6 +1582,16 @@ func main() {
 	
 	app := NewApp()
 
+	// Periodically remove expired sessions so the sessions table does not grow unbounded
+	go func() {
+		for {
+			if err := app.auth.CleanupExpiredSessions(); err != nil {
+				log.Printf("Error cleaning up expired sessions: %v", err)
+			}
+			time.Sleep(time.Hour)
+		}
+	}()
+
 	r := mux.NewRouter()
 	
 	// Serve static files (CSS, JS) from embedded filesystem
