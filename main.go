@@ -1294,7 +1294,7 @@ func (a *App) handleUpdateTimer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	fmt.Fprintf(w, entry.DurationString())
+	fmt.Fprint(w, entry.DurationString())
 }
 
 func (a *App) handleEditTime(w http.ResponseWriter, r *http.Request) {
