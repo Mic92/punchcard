@@ -1,6 +1,6 @@
 module punchcard
 
-go 1.22
+go 1.24.0
 
 require (
 	github.com/coreos/go-oidc/v3 v3.10.0
