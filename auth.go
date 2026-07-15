@@ -294,9 +294,10 @@ func (a *AuthService) SecureCookies() bool {
 
 // redirectToLogin redirects user to login page
 func (a *AuthService) redirectToLogin(w http.ResponseWriter, r *http.Request) {
-	// Store original URL in session for redirect after login
+	// Store original URL in session for redirect after login.
+	// Only allow local paths to prevent open redirects.
 	returnURL := r.URL.String()
-	if returnURL != "" && returnURL != "/" {
+	if returnURL != "" && returnURL != "/" && strings.HasPrefix(returnURL, "/") && !strings.HasPrefix(returnURL, "//") {
 		http.SetCookie(w, &http.Cookie{
 			Name:     "return_url",
 			Value:    url.QueryEscape(returnURL),

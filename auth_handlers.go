@@ -5,6 +5,7 @@ import (
 	"log"
 	"net/http"
 	"net/url"
+	"strings"
 	"time"
 )
 
@@ -131,7 +132,9 @@ func (a *App) handleCallback(w http.ResponseWriter, r *http.Request) {
 	// Redirect to original URL or home
 	returnURL := "/"
 	if returnCookie, err := r.Cookie("return_url"); err == nil {
-		if decodedURL, err := url.QueryUnescape(returnCookie.Value); err == nil {
+		// Only allow local paths to prevent open redirects
+		if decodedURL, err := url.QueryUnescape(returnCookie.Value); err == nil &&
+			strings.HasPrefix(decodedURL, "/") && !strings.HasPrefix(decodedURL, "//") {
 			returnURL = decodedURL
 		}
 		// Clear return URL cookie
