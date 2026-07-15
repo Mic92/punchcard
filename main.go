@@ -1323,54 +1323,52 @@ func (a *App) handleEditTime(w http.ResponseWriter, r *http.Request) {
 	}
 	userID := user.ID
 
-	if r.Method == "POST" {
-		// Handle time update
-		timeStr := r.FormValue("duration")
-		duration, err := parseDuration(timeStr)
-		if err != nil {
-			http.Error(w, fmt.Sprintf("Invalid time format: %v. Use single number for hours (e.g., '2') or H:MM format (e.g., '1:30')", err), http.StatusBadRequest)
-			return
-		}
-
-		// Find and update the entry
-		entry, err := a.getEntryById(userID, id)
-		if err != nil {
-			http.Error(w, "Entry not found", http.StatusNotFound)
-			return
-		}
-
-		if entry.IsRunning {
-			http.Error(w, "Cannot edit time for running entry", http.StatusBadRequest)
-			return
-		}
-
-		// Set manual duration anchored to the entry's actual date
-		// Place the end time at 17:00 on the entry's date, start time = end - duration
-		entryDate := entry.Date
-		endTime := time.Date(entryDate.Year(), entryDate.Month(), entryDate.Day(), 17, 0, 0, 0, time.Local)
-		entry.StartTime = endTime.Add(-duration)
-		entry.EndTime = endTime
-
-		// Update in database
-		if err := a.updateEntry(entry); err != nil {
-			log.Printf("Error updating entry: %v", err)
-			http.Error(w, "Internal server error", http.StatusInternalServerError)
-			return
-		}
-		
-		// Return updated entry
-		w.Header().Set("Content-Type", "text/html")
-		if err := a.templates.ExecuteTemplate(w, "time_entry.html", entry); err != nil {
-			log.Printf("Error executing template: %v", err)
-			w.WriteHeader(http.StatusInternalServerError)
-			fmt.Fprint(w, "Internal server error")
-			return
-		}
-		
-		// Update the week chart with out-of-band swap
-		a.writeWeekChartUpdate(w, userID, viewDate)
-		a.writeHeaderTotalsUpdate(w, userID, viewDate)
+	// Handle time update
+	timeStr := r.FormValue("duration")
+	duration, err := parseDuration(timeStr)
+	if err != nil {
+		http.Error(w, fmt.Sprintf("Invalid time format: %v. Use single number for hours (e.g., '2') or H:MM format (e.g., '1:30')", err), http.StatusBadRequest)
+		return
 	}
+
+	// Find and update the entry
+	entry, err := a.getEntryById(userID, id)
+	if err != nil {
+		http.Error(w, "Entry not found", http.StatusNotFound)
+		return
+	}
+
+	if entry.IsRunning {
+		http.Error(w, "Cannot edit time for running entry", http.StatusBadRequest)
+		return
+	}
+
+	// Set manual duration anchored to the entry's actual date
+	// Place the end time at 17:00 on the entry's date, start time = end - duration
+	entryDate := entry.Date
+	endTime := time.Date(entryDate.Year(), entryDate.Month(), entryDate.Day(), 17, 0, 0, 0, time.Local)
+	entry.StartTime = endTime.Add(-duration)
+	entry.EndTime = endTime
+
+	// Update in database
+	if err := a.updateEntry(entry); err != nil {
+		log.Printf("Error updating entry: %v", err)
+		http.Error(w, "Internal server error", http.StatusInternalServerError)
+		return
+	}
+	
+	// Return updated entry
+	w.Header().Set("Content-Type", "text/html")
+	if err := a.templates.ExecuteTemplate(w, "time_entry.html", entry); err != nil {
+		log.Printf("Error executing template: %v", err)
+		w.WriteHeader(http.StatusInternalServerError)
+		fmt.Fprint(w, "Internal server error")
+		return
+	}
+	
+	// Update the week chart with out-of-band swap
+	a.writeWeekChartUpdate(w, userID, viewDate)
+	a.writeHeaderTotalsUpdate(w, userID, viewDate)
 }
 
 func (a *App) handleEditDescription(w http.ResponseWriter, r *http.Request) {
