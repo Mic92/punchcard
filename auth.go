@@ -286,6 +286,12 @@ func (a *AuthService) AuthMiddleware(next http.Handler) http.Handler {
 	})
 }
 
+// SecureCookies reports whether cookies should be marked Secure,
+// based on the configured redirect URL scheme.
+func (a *AuthService) SecureCookies() bool {
+	return strings.HasPrefix(a.config.RedirectURL, "https://")
+}
+
 // redirectToLogin redirects user to login page
 func (a *AuthService) redirectToLogin(w http.ResponseWriter, r *http.Request) {
 	// Store original URL in session for redirect after login
@@ -296,7 +302,7 @@ func (a *AuthService) redirectToLogin(w http.ResponseWriter, r *http.Request) {
 			Value:    url.QueryEscape(returnURL),
 			Path:     "/",
 			HttpOnly: true,
-			Secure:   false, // Set to true in production with HTTPS
+			Secure:   a.SecureCookies(),
 			SameSite: http.SameSiteLaxMode,
 			MaxAge:   300, // 5 minutes
 		})

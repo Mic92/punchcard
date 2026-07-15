@@ -23,7 +23,7 @@ func (a *App) handleLogin(w http.ResponseWriter, r *http.Request) {
 		Value:    state,
 		Path:     "/",
 		HttpOnly: true,
-		Secure:   false, // Set to true in production with HTTPS
+		Secure:   a.auth.SecureCookies(),
 		SameSite: http.SameSiteLaxMode,
 		MaxAge:   300, // 5 minutes
 	})
@@ -35,7 +35,7 @@ func (a *App) handleLogin(w http.ResponseWriter, r *http.Request) {
 		Value:    verifier,
 		Path:     "/",
 		HttpOnly: true,
-		Secure:   false, // Set to true in production with HTTPS
+		Secure:   a.auth.SecureCookies(),
 		SameSite: http.SameSiteLaxMode,
 		MaxAge:   300, // 5 minutes
 	})
@@ -123,7 +123,7 @@ func (a *App) handleCallback(w http.ResponseWriter, r *http.Request) {
 		Value:    session.ID,
 		Path:     "/",
 		HttpOnly: true,
-		Secure:   false, // Set to true in production with HTTPS
+		Secure:   a.auth.SecureCookies(),
 		SameSite: http.SameSiteLaxMode,
 		MaxAge:   int(session.ExpiresAt.Sub(session.CreatedAt).Seconds()),
 	})
