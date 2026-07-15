@@ -24,22 +24,23 @@
           pkgs = nixpkgsFor.${system};
         in
         rec {
-          punchcard = pkgs.buildGoModule {
-            pname = "punchcard";
-            inherit version;
-            src = ./.;
-
-            vendorHash = "sha256-r4OA4wltHIQqIGysmER8Yn/NSKw2MUAK8JZF3ObTf0c=";
-
-            meta = with pkgs.lib; {
-              description = "A simple time tracking application";
-              homepage = "https://github.com/pinpox/punchcard";
-              license = licenses.agpl3Only;
-              maintainers = [ maintainers.pinpox ];
-              mainProgram = "punchcard";
-            };
-          };
+          punchcard = pkgs.callPackage ./nix/package.nix { inherit version; };
           default = punchcard;
+        }
+      );
+
+      nixosModules = rec {
+        punchcard = ./nix/module.nix;
+        default = punchcard;
+      };
+
+      checks = forAllSystems (
+        system:
+        nixpkgs.lib.optionalAttrs (nixpkgs.lib.hasSuffix "-linux" system) {
+          nixos-module = import ./nix/test.nix {
+            pkgs = nixpkgsFor.${system};
+            nixosModule = self.nixosModules.punchcard;
+          };
         }
       );
 
