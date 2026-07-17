@@ -116,6 +116,9 @@ func (a *App) getEntriesForDate(userID int, date time.Time) []TimeEntry {
 		
 		entries = append(entries, entry)
 	}
+	if err := rows.Err(); err != nil {
+		log.Printf("Error iterating entries: %v", err)
+	}
 	
 	return entries
 }
@@ -253,6 +256,10 @@ func (a *App) stopRunningEntries(userID int) ([]TimeEntry, error) {
 		}
 		
 		runningEntries = append(runningEntries, entry)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
 	}
 	rows.Close()
 	
@@ -645,7 +652,7 @@ func NewApp() *App {
 	tmpl := template.Must(template.New("").Funcs(funcMap).ParseFS(templateFS, "templates/*.html"))
 	
 	// Initialize database
-	db, err := initDatabase()
+	db, err := initDatabase(config.DatabaseURL)
 	if err != nil {
 		log.Fatal("Failed to initialize database:", err)
 	}
@@ -669,8 +676,8 @@ func NewApp() *App {
 	}
 }
 
-func initDatabase() (*sql.DB, error) {
-	db, err := sql.Open("sqlite3", "punchcard.db")
+func initDatabase(databasePath string) (*sql.DB, error) {
+	db, err := sql.Open("sqlite3", databasePath)
 	if err != nil {
 		return nil, err
 	}
@@ -985,6 +992,9 @@ func (a *App) getMonthEntries(userID int, year int, month time.Month) []TimeEntr
 		
 		entries = append(entries, entry)
 	}
+	if err := rows.Err(); err != nil {
+		log.Printf("Error iterating month entries: %v", err)
+	}
 	
 	return entries
 }
@@ -1284,7 +1294,7 @@ func (a *App) handleUpdateTimer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	fmt.Fprintf(w, entry.DurationString())
+	fmt.Fprint(w, entry.DurationString())
 }
 
 func (a *App) handleEditTime(w http.ResponseWriter, r *http.Request) {
@@ -1313,54 +1323,52 @@ func (a *App) handleEditTime(w http.ResponseWriter, r *http.Request) {
 	}
 	userID := user.ID
 
-	if r.Method == "POST" {
-		// Handle time update
-		timeStr := r.FormValue("duration")
-		duration, err := parseDuration(timeStr)
-		if err != nil {
-			http.Error(w, fmt.Sprintf("Invalid time format: %v. Use single number for hours (e.g., '2') or H:MM format (e.g., '1:30')", err), http.StatusBadRequest)
-			return
-		}
-
-		// Find and update the entry
-		entry, err := a.getEntryById(userID, id)
-		if err != nil {
-			http.Error(w, "Entry not found", http.StatusNotFound)
-			return
-		}
-
-		if entry.IsRunning {
-			http.Error(w, "Cannot edit time for running entry", http.StatusBadRequest)
-			return
-		}
-
-		// Set manual duration anchored to the entry's actual date
-		// Place the end time at 17:00 on the entry's date, start time = end - duration
-		entryDate := entry.Date
-		endTime := time.Date(entryDate.Year(), entryDate.Month(), entryDate.Day(), 17, 0, 0, 0, time.Local)
-		entry.StartTime = endTime.Add(-duration)
-		entry.EndTime = endTime
-
-		// Update in database
-		if err := a.updateEntry(entry); err != nil {
-			log.Printf("Error updating entry: %v", err)
-			http.Error(w, "Internal server error", http.StatusInternalServerError)
-			return
-		}
-		
-		// Return updated entry
-		w.Header().Set("Content-Type", "text/html")
-		if err := a.templates.ExecuteTemplate(w, "time_entry.html", entry); err != nil {
-			log.Printf("Error executing template: %v", err)
-			w.WriteHeader(http.StatusInternalServerError)
-			fmt.Fprint(w, "Internal server error")
-			return
-		}
-		
-		// Update the week chart with out-of-band swap
-		a.writeWeekChartUpdate(w, userID, viewDate)
-		a.writeHeaderTotalsUpdate(w, userID, viewDate)
+	// Handle time update
+	timeStr := r.FormValue("duration")
+	duration, err := parseDuration(timeStr)
+	if err != nil {
+		http.Error(w, fmt.Sprintf("Invalid time format: %v. Use single number for hours (e.g., '2') or H:MM format (e.g., '1:30')", err), http.StatusBadRequest)
+		return
 	}
+
+	// Find and update the entry
+	entry, err := a.getEntryById(userID, id)
+	if err != nil {
+		http.Error(w, "Entry not found", http.StatusNotFound)
+		return
+	}
+
+	if entry.IsRunning {
+		http.Error(w, "Cannot edit time for running entry", http.StatusBadRequest)
+		return
+	}
+
+	// Set manual duration anchored to the entry's actual date
+	// Place the end time at 17:00 on the entry's date, start time = end - duration
+	entryDate := entry.Date
+	endTime := time.Date(entryDate.Year(), entryDate.Month(), entryDate.Day(), 17, 0, 0, 0, time.Local)
+	entry.StartTime = endTime.Add(-duration)
+	entry.EndTime = endTime
+
+	// Update in database
+	if err := a.updateEntry(entry); err != nil {
+		log.Printf("Error updating entry: %v", err)
+		http.Error(w, "Internal server error", http.StatusInternalServerError)
+		return
+	}
+	
+	// Return updated entry
+	w.Header().Set("Content-Type", "text/html")
+	if err := a.templates.ExecuteTemplate(w, "time_entry.html", entry); err != nil {
+		log.Printf("Error executing template: %v", err)
+		w.WriteHeader(http.StatusInternalServerError)
+		fmt.Fprint(w, "Internal server error")
+		return
+	}
+	
+	// Update the week chart with out-of-band swap
+	a.writeWeekChartUpdate(w, userID, viewDate)
+	a.writeHeaderTotalsUpdate(w, userID, viewDate)
 }
 
 func (a *App) handleEditDescription(w http.ResponseWriter, r *http.Request) {
@@ -1581,6 +1589,16 @@ func main() {
 	}
 	
 	app := NewApp()
+
+	// Periodically remove expired sessions so the sessions table does not grow unbounded
+	go func() {
+		for {
+			if err := app.auth.CleanupExpiredSessions(); err != nil {
+				log.Printf("Error cleaning up expired sessions: %v", err)
+			}
+			time.Sleep(time.Hour)
+		}
+	}()
 
 	r := mux.NewRouter()
 	

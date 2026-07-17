@@ -5,6 +5,7 @@ import (
 	"log"
 	"net/http"
 	"net/url"
+	"strings"
 	"time"
 )
 
@@ -23,7 +24,7 @@ func (a *App) handleLogin(w http.ResponseWriter, r *http.Request) {
 		Value:    state,
 		Path:     "/",
 		HttpOnly: true,
-		Secure:   false, // Set to true in production with HTTPS
+		Secure:   a.auth.SecureCookies(),
 		SameSite: http.SameSiteLaxMode,
 		MaxAge:   300, // 5 minutes
 	})
@@ -35,7 +36,7 @@ func (a *App) handleLogin(w http.ResponseWriter, r *http.Request) {
 		Value:    verifier,
 		Path:     "/",
 		HttpOnly: true,
-		Secure:   false, // Set to true in production with HTTPS
+		Secure:   a.auth.SecureCookies(),
 		SameSite: http.SameSiteLaxMode,
 		MaxAge:   300, // 5 minutes
 	})
@@ -123,7 +124,7 @@ func (a *App) handleCallback(w http.ResponseWriter, r *http.Request) {
 		Value:    session.ID,
 		Path:     "/",
 		HttpOnly: true,
-		Secure:   false, // Set to true in production with HTTPS
+		Secure:   a.auth.SecureCookies(),
 		SameSite: http.SameSiteLaxMode,
 		MaxAge:   int(session.ExpiresAt.Sub(session.CreatedAt).Seconds()),
 	})
@@ -131,7 +132,9 @@ func (a *App) handleCallback(w http.ResponseWriter, r *http.Request) {
 	// Redirect to original URL or home
 	returnURL := "/"
 	if returnCookie, err := r.Cookie("return_url"); err == nil {
-		if decodedURL, err := url.QueryUnescape(returnCookie.Value); err == nil {
+		// Only allow local paths to prevent open redirects
+		if decodedURL, err := url.QueryUnescape(returnCookie.Value); err == nil &&
+			strings.HasPrefix(decodedURL, "/") && !strings.HasPrefix(decodedURL, "//") {
 			returnURL = decodedURL
 		}
 		// Clear return URL cookie
@@ -248,9 +251,14 @@ func (a *App) getUserStats(userID int) (*UserStats, error) {
 		log.Printf("Error getting total entries: %v", err)
 	}
 
-	// Total hours this week (only billable)
+	// Total hours this week (only billable).
+	// Week starts on Monday, matching getWeekStats.
 	now := todayStart()
-	weekStart := now.AddDate(0, 0, -int(now.Weekday()))
+	weekday := int(now.Weekday())
+	if weekday == 0 { // Sunday
+		weekday = 7
+	}
+	weekStart := now.AddDate(0, 0, -(weekday - 1))
 	weekEnd := weekStart.AddDate(0, 0, 7)
 	
 	rows, err := a.db.Query(`

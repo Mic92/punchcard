@@ -15,6 +15,11 @@ import (
 	"golang.org/x/oauth2"
 )
 
+// contextKey is a private type for context values to avoid collisions
+type contextKey string
+
+const userContextKey contextKey = "user"
+
 // User represents a user in the system
 type User struct {
 	ID          int       `json:"id"`
@@ -276,22 +281,29 @@ func (a *AuthService) AuthMiddleware(next http.Handler) http.Handler {
 		}
 
 		// Add user to request context
-		ctx := context.WithValue(r.Context(), "user", user)
+		ctx := context.WithValue(r.Context(), userContextKey, user)
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})
 }
 
+// SecureCookies reports whether cookies should be marked Secure,
+// based on the configured redirect URL scheme.
+func (a *AuthService) SecureCookies() bool {
+	return strings.HasPrefix(a.config.RedirectURL, "https://")
+}
+
 // redirectToLogin redirects user to login page
 func (a *AuthService) redirectToLogin(w http.ResponseWriter, r *http.Request) {
-	// Store original URL in session for redirect after login
+	// Store original URL in session for redirect after login.
+	// Only allow local paths to prevent open redirects.
 	returnURL := r.URL.String()
-	if returnURL != "" && returnURL != "/" {
+	if returnURL != "" && returnURL != "/" && strings.HasPrefix(returnURL, "/") && !strings.HasPrefix(returnURL, "//") {
 		http.SetCookie(w, &http.Cookie{
 			Name:     "return_url",
 			Value:    url.QueryEscape(returnURL),
 			Path:     "/",
 			HttpOnly: true,
-			Secure:   false, // Set to true in production with HTTPS
+			Secure:   a.SecureCookies(),
 			SameSite: http.SameSiteLaxMode,
 			MaxAge:   300, // 5 minutes
 		})
@@ -302,7 +314,7 @@ func (a *AuthService) redirectToLogin(w http.ResponseWriter, r *http.Request) {
 
 // GetUserFromContext extracts user from request context
 func GetUserFromContext(r *http.Request) *User {
-	if user, ok := r.Context().Value("user").(*User); ok {
+	if user, ok := r.Context().Value(userContextKey).(*User); ok {
 		return user
 	}
 	return nil
