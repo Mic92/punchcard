@@ -19,6 +19,9 @@ type Config struct {
 	DatabaseURL string
 	OIDC        OIDCConfig
 	Snowflakes  bool
+	// DevUser, when non-empty, disables OIDC and logs every request in as
+	// this user. Intended for local development only.
+	DevUser string
 }
 
 // LoadConfig loads configuration from environment variables.
@@ -27,6 +30,7 @@ func LoadConfig() Config {
 		Port:        getEnv("PORT", "8080"),
 		DatabaseURL: getEnv("DATABASE_URL", "punchcard.db"),
 		Snowflakes:  getEnv("SNOWFLAKES", "false") == "true",
+		DevUser:     getEnv("PUNCHCARD_DEV_USER", ""),
 		OIDC: OIDCConfig{
 			IssuerURL:    getEnv("OIDC_ISSUER_URL", ""),
 			ClientID:     getEnv("OIDC_CLIENT_ID", ""),

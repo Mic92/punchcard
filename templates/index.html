@@ -33,7 +33,11 @@
         <!-- Top Header -->
         <header class="top-header">
             <div class="header-left">
-                <div class="current-day" onclick="showDatePicker()" title="Click to select date">{{.ViewDate.Format "Monday, January 2, 2006"}}</div>
+                <div class="date-nav">
+                    <a href="{{.PrevDayURL}}" class="nav-arrow" title="Previous day (←)" aria-label="Previous day">‹</a>
+                    <button type="button" class="current-day" onclick="showDatePicker()" title="Click to select date">{{.ViewDate.Format "Monday, January 2, 2006"}}</button>
+                    <a href="{{.NextDayURL}}" class="nav-arrow" title="Next day (→)" aria-label="Next day">›</a>
+                </div>
                 <input type="date"
                        id="date-picker"
                        class="hidden-date-picker"
@@ -51,7 +55,7 @@
                 {{end}}
                 {{if .User}}
                 <div class="user-menu">
-                    <button class="user-btn" onclick="toggleUserMenu()" title="User menu">
+                    <button class="user-btn" onclick="toggleUserMenu()" title="User menu" aria-haspopup="true" aria-expanded="false" aria-controls="user-dropdown">
                         {{.User.Name}}
                     </button>
                     <div class="user-dropdown" id="user-dropdown">
@@ -63,33 +67,20 @@
             </div>
         </header>
 
-        <!-- Date Navigation -->
-        <div class="date-header">
-            <a href="{{.PrevDayURL}}" class="nav-btn prev-btn" title="Previous day (←)">
-                ‹
-            </a>
-            <div class="date-display">
-                <!-- Navigation buttons removed - using header counters instead -->
-            </div>
-            <a href="{{.NextDayURL}}" class="nav-btn next-btn" title="Next day (→)">
-                ›
-            </a>
-        </div>
-
         <!-- Weekly chart -->
         <div class="week-chart">
             <div class="chart-container">
                 {{range .WeekStats}}
-                <div class="day-bar {{if .IsToday}}today{{end}} {{if .IsViewDay}}selected{{end}}" 
-                     onclick="window.location.href='{{.Date.Format "/2006-01-02"}}'"
-                     title="{{.DayName}}, {{.Date.Format "2006-01-02"}}: {{fmtHours .TotalHours}}">
+                <a class="day-bar {{if .IsToday}}today{{end}} {{if .IsViewDay}}selected{{end}}"
+                   href="{{.Date.Format "/2006-01-02"}}"
+                   title="{{.DayName}}, {{.Date.Format "2006-01-02"}}: {{fmtHours .TotalHours}}">
                     <div class="hours-label">{{if gt .TotalHours 0.0}}{{fmtHours .TotalHours}}{{end}}</div>
                     <div class="bar" style="height: {{.BarHeight}}px;"></div>
                     <div class="day-label">
                         <div class="day-name">{{.DayName}}</div>
                         <div class="day-date">{{.DateShort}}</div>
                     </div>
-                </div>
+                </a>
                 {{end}}
             </div>
         </div>
@@ -490,8 +481,10 @@
         // User menu toggle
         function toggleUserMenu() {
             const dropdown = document.getElementById('user-dropdown');
+            const button = document.querySelector('.user-btn');
             if (dropdown) {
-                dropdown.classList.toggle('show');
+                const open = dropdown.classList.toggle('show');
+                button?.setAttribute('aria-expanded', open);
             }
         }
 
@@ -499,9 +492,10 @@
         document.addEventListener('click', function(e) {
             const userMenu = e.target.closest('.user-menu');
             const dropdown = document.getElementById('user-dropdown');
-            
+
             if (!userMenu && dropdown) {
                 dropdown.classList.remove('show');
+                document.querySelector('.user-btn')?.setAttribute('aria-expanded', 'false');
             }
         });
     </script>

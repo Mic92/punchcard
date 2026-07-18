@@ -14,7 +14,11 @@
         <!-- Top Header -->
         <header class="top-header">
             <div class="header-left">
-                <div class="current-day">{{.ViewDate.Format "January 2006"}}</div>
+                <div class="date-nav">
+                    <a href="{{.MonthStats.PrevMonthURL}}" class="nav-arrow" title="Previous month (←)" aria-label="Previous month">‹</a>
+                    <div class="current-day">{{.ViewDate.Format "January 2006"}}</div>
+                    <a href="{{.MonthStats.NextMonthURL}}" class="nav-arrow" title="Next month (→)" aria-label="Next month">›</a>
+                </div>
                 <div class="hours-summary">
                     <a href="{{.TodayURL}}" class="week-hours" title="Go to today">This week: {{fmtHours .WeekHours}}</a>
                     <span class="month-hours">This month: {{fmtHours .MonthHours}}</span>
@@ -25,7 +29,7 @@
                 <a href="{{.TodayURL}}" class="today-header-btn" title="Go to today">Today</a>
                 {{if .User}}
                 <div class="user-menu">
-                    <button class="user-btn" onclick="toggleUserMenu()" title="User menu">
+                    <button class="user-btn" onclick="toggleUserMenu()" title="User menu" aria-haspopup="true" aria-expanded="false" aria-controls="user-dropdown">
                         {{.User.Name}}
                     </button>
                     <div class="user-dropdown" id="user-dropdown">
@@ -36,19 +40,6 @@
                 {{end}}
             </div>
         </header>
-
-        <!-- Month Navigation -->
-        <div class="month-header">
-            <a href="{{.MonthStats.PrevMonthURL}}" class="nav-btn prev-btn" title="Previous month (←)">
-                ‹
-            </a>
-            <div class="month-display">
-                <!-- Today button removed - using week counter in header instead -->
-            </div>
-            <a href="{{.MonthStats.NextMonthURL}}" class="nav-btn next-btn" title="Next month (→)">
-                ›
-            </a>
-        </div>
 
         <!-- Monthly calendar -->
         <div class="month-calendar">
@@ -66,9 +57,10 @@
             <!-- Calendar grid -->
             <div class="calendar-grid">
                 {{range .MonthStats.Days}}
-                <div class="calendar-day {{if not .IsInMonth}}other-month{{end}} {{if .IsToday}}today{{end}} {{if .HasEntries}}has-entries{{end}}" 
-                     {{if .IsInMonth}}onclick="window.location.href='{{.Date.Format "/2006-01-02"}}'"{{end}}
-                     title="{{.Date.Format "2006-01-02"}}{{if .HasEntries}}: {{fmtHours .TotalHours}}, {{.EntryCount}} entries{{end}}">
+                {{if .IsInMonth}}
+                <a class="calendar-day {{if .IsToday}}today{{end}} {{if .HasEntries}}has-entries{{end}}"
+                   href="{{.Date.Format "/2006-01-02"}}"
+                   title="{{.Date.Format "2006-01-02"}}{{if .HasEntries}}: {{fmtHours .TotalHours}}, {{.EntryCount}} entries{{end}}">
                     <div class="day-number">{{.DayNumber}}</div>
                     {{if .HasEntries}}
                         <div class="day-info">
@@ -81,7 +73,12 @@
                             {{end}}
                         </div>
                     {{end}}
+                </a>
+                {{else}}
+                <div class="calendar-day other-month" title="{{.Date.Format "2006-01-02"}}">
+                    <div class="day-number">{{.DayNumber}}</div>
                 </div>
+                {{end}}
                 {{end}}
             </div>
         </div>
@@ -110,8 +107,10 @@
         // User menu toggle
         function toggleUserMenu() {
             const dropdown = document.getElementById('user-dropdown');
+            const button = document.querySelector('.user-btn');
             if (dropdown) {
-                dropdown.classList.toggle('show');
+                const open = dropdown.classList.toggle('show');
+                button?.setAttribute('aria-expanded', open);
             }
         }
 
@@ -119,9 +118,10 @@
         document.addEventListener('click', function(e) {
             const userMenu = e.target.closest('.user-menu');
             const dropdown = document.getElementById('user-dropdown');
-            
+
             if (!userMenu && dropdown) {
                 dropdown.classList.remove('show');
+                document.querySelector('.user-btn')?.setAttribute('aria-expanded', 'false');
             }
         });
 
