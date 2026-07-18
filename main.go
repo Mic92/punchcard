@@ -277,17 +277,24 @@ func NewApp() *App {
 		log.Fatal("Failed to initialize database:", err)
 	}
 
-	err = config.ValidateOIDCConfig()
-	if err != nil {
-		log.Fatal("OIDC configuration required:", err)
-	}
+	var authService *AuthService
 
-	authService, err := NewAuthService(store, config.OIDC)
-	if err != nil {
-		log.Fatal("Failed to initialize auth service:", err)
-	}
+	if config.DevUser != "" {
+		log.Printf("WARNING: dev auth mode enabled, all requests act as %s", config.DevUser)
+	} else {
+		err = config.ValidateOIDCConfig()
+		if err != nil {
+			log.Fatal("OIDC configuration required:", err)
+		}
 
-	log.Printf("OIDC authentication enabled with issuer: %s", config.OIDC.IssuerURL)
+		authService, err = NewAuthService(store, config.OIDC)
+		if err != nil {
+			log.Fatal("Failed to initialize auth service:", err)
+		}
+
+		log.Printf("OIDC authentication enabled with issuer: %s", config.OIDC.IssuerURL)
+		log.Printf("Redirect URL: %s", config.OIDC.RedirectURL)
+	}
 
 	return &App{
 		store:     store,
@@ -1321,15 +1328,25 @@ func newRouter(app *App) (*mux.Router, error) {
 
 	router.PathPrefix("/static/").Handler(http.StripPrefix("/static/", http.FileServer(http.FS(staticSub))))
 
-	// Authentication routes (unprotected)
-	router.HandleFunc("/login", app.handleLoginPage).Methods("GET")
-	router.HandleFunc("/login/start", app.handleLogin).Methods("GET")
-	router.HandleFunc("/callback", app.handleCallback).Methods("GET")
-	router.HandleFunc("/logout", app.handleLogout).Methods("GET", "POST")
-
 	// Application routes behind authentication
 	appRoutes := router.NewRoute().Subrouter()
-	appRoutes.Use(app.auth.AuthMiddleware)
+
+	if app.config.DevUser != "" {
+		redirectHome := func(writer http.ResponseWriter, req *http.Request) {
+			http.Redirect(writer, req, "/", http.StatusFound)
+		}
+		router.HandleFunc("/login", redirectHome).Methods("GET")
+		router.HandleFunc("/login/start", redirectHome).Methods("GET")
+		router.HandleFunc("/logout", redirectHome).Methods("GET", "POST")
+		appRoutes.Use(app.devAuthMiddleware)
+	} else {
+		// Authentication routes (unprotected)
+		router.HandleFunc("/login", app.handleLoginPage).Methods("GET")
+		router.HandleFunc("/login/start", app.handleLogin).Methods("GET")
+		router.HandleFunc("/callback", app.handleCallback).Methods("GET")
+		router.HandleFunc("/logout", app.handleLogout).Methods("GET", "POST")
+		appRoutes.Use(app.auth.AuthMiddleware)
+	}
 
 	appRoutes.HandleFunc("/profile", app.handleUserProfile).Methods("GET")
 	appRoutes.HandleFunc("/running-status", app.handleRunningStatus).Methods("GET")
@@ -1359,25 +1376,27 @@ func main() {
 
 	app := NewApp()
 
-	// Periodically remove expired sessions so the sessions table does not grow unbounded
-	go func() {
-		for {
-			err := app.auth.CleanupExpiredSessions(context.Background())
-			if err != nil {
-				log.Printf("Error cleaning up expired sessions: %v", err)
-			}
+	// Periodically remove expired sessions so the sessions table does not grow unbounded.
+	// Dev auth mode has no sessions, so no cleanup is needed there.
+	if app.auth != nil {
+		go func() {
+			for {
+				err := app.auth.CleanupExpiredSessions(context.Background())
+				if err != nil {
+					log.Printf("Error cleaning up expired sessions: %v", err)
+				}
 
-			time.Sleep(sessionCleanupInterval)
-		}
-	}()
+				time.Sleep(sessionCleanupInterval)
+			}
+		}()
+	}
 
 	router, err := newRouter(app)
 	if err != nil {
 		log.Fatal(err)
 	}
 
-	log.Printf("Server starting on :%s with OIDC authentication...", app.config.Port)
-	log.Printf("Redirect URL: %s", app.config.OIDC.RedirectURL)
+	log.Printf("Server starting on :%s", app.config.Port)
 
 	var server http.Server
 

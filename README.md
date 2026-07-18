@@ -40,6 +40,12 @@ OIDC_CLIENT_SECRET=your-client-secret        # OAuth client secret
 OIDC_REDIRECT_URL=http://domain.tld/callback # OAuth redirect URL
 ```
 
+For local development you can bypass OIDC entirely:
+
+```bash
+PUNCHCARD_DEV_USER=dev@example.com  # Log every request in as this user (never use in production)
+```
+
 ### Importing to Kimai
 
 Download the JSON export from the punchcard UI (daily or monthly), then import

@@ -66,6 +66,7 @@ func setupTestApp(t *testing.T) *App {
 				RedirectURL:  "",
 			},
 			Snowflakes: false,
+			DevUser:    "",
 		},
 	}
 }

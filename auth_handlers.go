@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"log"
 	"net/http"
 	"net/url"
@@ -15,6 +16,38 @@ func sanitizeLogValue(value string) string {
 	value = strings.ReplaceAll(value, "\n", "\\n")
 
 	return strings.ReplaceAll(value, "\r", "\\r")
+}
+
+// devAuthMiddleware injects the configured dev user into every request. It is
+// only used when PUNCHCARD_DEV_USER is set (local development without OIDC).
+func (a *App) devAuthMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(writer http.ResponseWriter, req *http.Request) {
+		user, err := a.store.GetUserByOIDCSubject(req.Context(), "dev:"+a.config.DevUser)
+		if errors.Is(err, errUserNotFound) {
+			now := time.Now()
+			newUser := User{
+				ID:          0,
+				OIDCSubject: "dev:" + a.config.DevUser,
+				Email:       a.config.DevUser,
+				Name:        a.config.DevUser,
+				CreatedAt:   now,
+				LastLoginAt: now,
+			}
+
+			newUser.ID, err = a.store.CreateUser(req.Context(), newUser)
+			user = &newUser
+		}
+
+		if err != nil {
+			log.Printf("Dev auth: failed to load user: %v", err)
+			http.Error(writer, "Internal server error", http.StatusInternalServerError)
+
+			return
+		}
+
+		ctx := context.WithValue(req.Context(), userContextKey, user)
+		next.ServeHTTP(writer, req.WithContext(ctx))
+	})
 }
 
 // handleLogin initiates the OIDC login flow.
