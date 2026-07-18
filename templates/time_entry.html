@@ -3,6 +3,8 @@
     <div class="entry-row">
         <div class="billable-checkbox">
             <button class="billable-btn {{if .Billable}}billable-active{{end}}"
+                    aria-pressed="{{.Billable}}"
+                    aria-label="Billable"
                     hx-post="/{{.Date.Format "2006-01-02"}}/toggle-billable/{{.ID}}"
                     hx-target="#entry-{{.ID}}"
                     hx-swap="outerHTML"
@@ -48,7 +50,8 @@
                 hx-target="#entry-{{.ID}}"
                 hx-swap="outerHTML"
                 hx-confirm="Delete this time entry?"
-                title="Delete entry">
+                title="Delete entry"
+                aria-label="Delete entry">
             ✕
         </button>
     </div>
