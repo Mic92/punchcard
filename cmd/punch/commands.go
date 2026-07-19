@@ -28,12 +28,11 @@ func cmdStart(args []string, stdout io.Writer) error {
 	flags := newFlagSet("start", stdout, &jsonOut)
 	flags.StringVar(&date, "date", "", "entry date as YYYY-MM-DD (default: today)")
 
-	err := flags.Parse(args)
+	description, err := parseWithPositional(flags, args)
 	if err != nil {
-		return fmt.Errorf("failed to parse flags: %w", err)
+		return err
 	}
 
-	description := flags.Arg(0)
 	if description == "" {
 		return errDescriptionRequired
 	}
@@ -182,8 +181,126 @@ func cmdEntries(args []string, stdout io.Writer) error {
 			billable = "not billable"
 		}
 
-		printf(stdout, "%s %s  %-8s  %-13s  %s\n", marker, item.Date, item.Duration, billable, item.Description)
+		printf(stdout, "%s %-5d %s  %-8s  %-13s  %s\n",
+			marker, item.ID, item.Date, item.Duration, billable, item.Description)
 	}
+
+	return nil
+}
+
+// cmdEdit updates fields of an existing entry by ID.
+func cmdEdit(args []string, stdout io.Writer) error {
+	var (
+		jsonOut     bool
+		description string
+		duration    string
+		billable    string
+		date        string
+	)
+
+	flags := newFlagSet("edit", stdout, &jsonOut)
+	flags.StringVar(&description, "description", "", "new task description")
+	flags.StringVar(&duration, "duration", "", "new duration, e.g. '1:30' or '1.5' (hours)")
+	flags.StringVar(&billable, "billable", "", "set billable flag: true or false")
+	flags.StringVar(&date, "date", "", "move the entry to this date (YYYY-MM-DD)")
+
+	entryID, err := parseWithPositional(flags, args)
+	if err != nil {
+		return err
+	}
+
+	if entryID == "" {
+		return errEntryIDRequired
+	}
+
+	body, err := editRequestBody(description, duration, billable, date)
+	if err != nil {
+		return err
+	}
+
+	apiClient, err := loadClient(jsonOut)
+	if err != nil {
+		return err
+	}
+
+	var response updateResponse
+
+	err = apiClient.call(stdout, http.MethodPatch, "/entries/"+entryID, body, &response)
+	if err != nil || jsonOut {
+		return err
+	}
+
+	printf(stdout, "Updated #%d: %s (%s)\n",
+		response.Updated.ID, response.Updated.Description, response.Updated.Duration)
+
+	return nil
+}
+
+// editRequestBody builds the PATCH body from the provided flags.
+func editRequestBody(description, duration, billable, date string) (string, error) {
+	fields := map[string]any{}
+
+	if description != "" {
+		fields["description"] = description
+	}
+
+	if duration != "" {
+		fields["duration"] = duration
+	}
+
+	if date != "" {
+		fields["date"] = date
+	}
+
+	if billable != "" {
+		if billable != "true" && billable != "false" {
+			return "", errBillableInvalid
+		}
+
+		fields["billable"] = billable == "true"
+	}
+
+	if len(fields) == 0 {
+		return "", errNoEditFields
+	}
+
+	body, err := json.Marshal(fields)
+	if err != nil {
+		return "", fmt.Errorf("failed to encode request: %w", err)
+	}
+
+	return string(body), nil
+}
+
+// cmdDelete removes an entry by ID.
+func cmdDelete(args []string, stdout io.Writer) error {
+	var jsonOut bool
+
+	flags := newFlagSet("delete", stdout, &jsonOut)
+
+	entryID, err := parseWithPositional(flags, args)
+	if err != nil {
+		return err
+	}
+
+	if entryID == "" {
+		return errEntryIDRequired
+	}
+
+	apiClient, err := loadClient(jsonOut)
+	if err != nil {
+		return err
+	}
+
+	var response deleteResponse
+
+	err = apiClient.call(stdout, http.MethodDelete, "/entries/"+entryID, "", &response)
+	if err != nil || jsonOut {
+		return err
+	}
+
+	printf(stdout, "Deleted #%d: %s (%s, %s)\n",
+		response.Deleted.ID, response.Deleted.Description, response.Deleted.Date, response.Deleted.Duration)
 
 	return nil
 }

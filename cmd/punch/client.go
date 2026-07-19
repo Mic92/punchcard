@@ -35,7 +35,11 @@ func (c *client) request(method, path, body string) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), requestTimeout)
 	defer cancel()
 
-	req, err := http.NewRequestWithContext(ctx, method, c.config.URL+"/api/v1"+path, strings.NewReader(body))
+	// The user of the CLI chooses the server URL and entry IDs, so the gosec
+	// SSRF finding does not apply here.
+	url := c.config.URL + "/api/v1" + path
+
+	req, err := http.NewRequestWithContext(ctx, method, url, strings.NewReader(body)) //nolint:gosec // G704
 	if err != nil {
 		return nil, fmt.Errorf("failed to build request: %w", err)
 	}
@@ -46,7 +50,7 @@ func (c *client) request(method, path, body string) ([]byte, error) {
 		req.Header.Set("Content-Type", "application/json")
 	}
 
-	resp, err := c.http.Do(req)
+	resp, err := c.http.Do(req) //nolint:gosec // G704: see above.
 	if err != nil {
 		return nil, fmt.Errorf("request to %s failed: %w", c.config.URL, err)
 	}
@@ -135,6 +139,16 @@ type startResponse struct {
 // stopResponse mirrors POST /api/v1/timers/stop.
 type stopResponse struct {
 	Stopped []entry `json:"stopped"`
+}
+
+// updateResponse mirrors PATCH /api/v1/entries/{id}.
+type updateResponse struct {
+	Updated entry `json:"updated"`
+}
+
+// deleteResponse mirrors DELETE /api/v1/entries/{id}.
+type deleteResponse struct {
+	Deleted entry `json:"deleted"`
 }
 
 // entriesResponse mirrors GET /api/v1/entries.

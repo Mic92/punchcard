@@ -22,6 +22,9 @@ Commands:
   stop      Stop the running timer
   status    Show the running timer and today's totals
   entries   List entries:   punch entries [--from YYYY-MM-DD] [--to YYYY-MM-DD]
+  edit      Edit an entry:  punch edit ID [--description TEXT] [--duration 1:30]
+            [--billable true|false] [--date YYYY-MM-DD]
+  delete    Delete an entry: punch delete ID
   export    Export a month as Kimai JSON: punch export [--month YYYY-MM] [-o FILE]
 
 Options accepted by every command:
@@ -69,6 +72,9 @@ var (
 	errURLAndTokenRequired = errors.New("both --url and --token are required")
 	errUnknownCommand      = errors.New("unknown command")
 	errDescriptionRequired = errors.New("a task description is required, e.g. punch start \"write report\"")
+	errEntryIDRequired     = errors.New("an entry id is required; find it with 'punch entries'")
+	errBillableInvalid     = errors.New("--billable must be 'true' or 'false'")
+	errNoEditFields        = errors.New("nothing to change; pass --description, --duration, --billable, or --date")
 )
 
 // cliConfig is the on-disk configuration written by 'punch setup'.
@@ -198,17 +204,43 @@ func commandHandlers() map[string]commandHandler {
 		"stop":    cmdStop,
 		"status":  cmdStatus,
 		"entries": cmdEntries,
+		"edit":    cmdEdit,
+		"delete":  cmdDelete,
 		"export":  cmdExport,
 	}
 }
 
 // exitCodeFor distinguishes usage errors from runtime errors.
 func exitCodeFor(err error) int {
-	if errors.Is(err, errURLAndTokenRequired) || errors.Is(err, errDescriptionRequired) {
+	if errors.Is(err, errURLAndTokenRequired) || errors.Is(err, errDescriptionRequired) ||
+		errors.Is(err, errEntryIDRequired) || errors.Is(err, errBillableInvalid) || errors.Is(err, errNoEditFields) {
 		return exitUsage
 	}
 
 	return exitError
+}
+
+// parseWithPositional parses flags that may be preceded by one positional
+// argument (e.g. 'punch edit 42 --duration 1:30'), which the standard flag
+// package would otherwise treat as the end of flag parsing.
+func parseWithPositional(flags *flag.FlagSet, args []string) (string, error) {
+	positional := ""
+
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		positional = args[0]
+		args = args[1:]
+	}
+
+	err := flags.Parse(args)
+	if err != nil {
+		return "", fmt.Errorf("failed to parse flags: %w", err)
+	}
+
+	if positional == "" {
+		positional = flags.Arg(0)
+	}
+
+	return positional, nil
 }
 
 // newFlagSet creates a flag set with a --json flag shared by all commands.
