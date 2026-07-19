@@ -166,6 +166,52 @@ func TestAPIEntries(t *testing.T) {
 	}
 }
 
+func TestAPIUpdateEntry(t *testing.T) {
+	t.Parallel()
+
+	app, router, token := setupAPITest(t)
+
+	start, _ := time.Parse(timestampLayout, testMondayNine)
+	insertTestEntry(t, app.store, "draft", testMonday, start, start.Add(time.Hour), false, true)
+
+	status, response := apiRequest(t, router, token, http.MethodPatch, "/api/v1/entries/1",
+		`{"description": "final report", "duration": "2:30", "billable": false}`)
+	expectStatus(t, "update", status, http.StatusOK, response)
+
+	updated, isMap := response["updated"].(map[string]any)
+	if !isMap || updated["description"] != "final report" ||
+		updated["duration_seconds"] != float64(9000) || updated["billable"] != false {
+		t.Fatalf("unexpected updated entry: %v", response)
+	}
+
+	status, response = apiRequest(t, router, token, http.MethodPatch, "/api/v1/entries/1", `{}`)
+	expectStatus(t, "empty update", status, http.StatusBadRequest, response)
+
+	status, response = apiRequest(t, router, token, http.MethodPatch, "/api/v1/entries/999",
+		`{"billable": true}`)
+	expectStatus(t, "missing entry", status, http.StatusNotFound, response)
+}
+
+func TestAPIDeleteEntry(t *testing.T) {
+	t.Parallel()
+
+	app, router, token := setupAPITest(t)
+
+	start, _ := time.Parse(timestampLayout, testMondayNine)
+	insertTestEntry(t, app.store, "obsolete", testMonday, start, start.Add(time.Hour), false, true)
+
+	status, response := apiRequest(t, router, token, http.MethodDelete, "/api/v1/entries/1", "")
+	expectStatus(t, "delete", status, http.StatusOK, response)
+
+	deleted, isMap := response["deleted"].(map[string]any)
+	if !isMap || deleted["description"] != "obsolete" {
+		t.Fatalf("unexpected delete receipt: %v", response)
+	}
+
+	status, response = apiRequest(t, router, token, http.MethodDelete, "/api/v1/entries/1", "")
+	expectStatus(t, "delete again", status, http.StatusNotFound, response)
+}
+
 func TestAPIExport(t *testing.T) {
 	t.Parallel()
 

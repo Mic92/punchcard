@@ -1091,11 +1091,7 @@ func (a *App) handleEditTime(writer http.ResponseWriter, req *http.Request) {
 		return
 	}
 
-	// Anchor the manual duration at 17:00 on the entry's date, start time = end - duration.
-	endTime := time.Date(entry.Date.Year(), entry.Date.Month(), entry.Date.Day(),
-		manualEntryEndHour, 0, 0, 0, time.Now().Location())
-	entry.StartTime = endTime.Add(-duration)
-	entry.EndTime = endTime
+	setManualDuration(&entry, duration)
 
 	err = a.store.UpdateEntry(ctx, entry)
 	if err != nil {
@@ -1232,6 +1228,15 @@ func (a *App) handleDeleteEntry(writer http.ResponseWriter, req *http.Request) {
 	a.writeHeaderTotalsUpdate(ctx, writer, user.ID, viewDate)
 }
 
+// setManualDuration anchors a manually entered duration at 17:00 on the
+// entry's date, with the start time derived as end - duration.
+func setManualDuration(entry *TimeEntry, duration time.Duration) {
+	endTime := time.Date(entry.Date.Year(), entry.Date.Month(), entry.Date.Day(),
+		manualEntryEndHour, 0, 0, 0, time.Now().Location())
+	entry.StartTime = endTime.Add(-duration)
+	entry.EndTime = endTime
+}
+
 // templateFuncs returns the helper functions available to templates.
 func templateFuncs() template.FuncMap {
 	return template.FuncMap{
@@ -1335,6 +1340,8 @@ func newRouter(app *App) (*mux.Router, error) {
 	apiRoutes.HandleFunc("/timers/start", app.handleAPIStartTimer).Methods("POST")
 	apiRoutes.HandleFunc("/timers/stop", app.handleAPIStopTimer).Methods("POST")
 	apiRoutes.HandleFunc("/entries", app.handleAPIEntries).Methods("GET")
+	apiRoutes.HandleFunc("/entries/{id:[0-9]+}", app.handleAPIUpdateEntry).Methods("PATCH")
+	apiRoutes.HandleFunc("/entries/{id:[0-9]+}", app.handleAPIDeleteEntry).Methods("DELETE")
 	apiRoutes.HandleFunc("/export", app.handleAPIExport).Methods("GET")
 
 	// Application routes behind authentication

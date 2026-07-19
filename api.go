@@ -7,8 +7,11 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
+
+	"github.com/gorilla/mux"
 )
 
 // maxAPIBodySize limits JSON request bodies to protect against abuse.
@@ -18,6 +21,8 @@ const maxAPIBodySize = 64 * 1024
 var (
 	errDescriptionRequired = errors.New("description is required")
 	errInvalidJSONBody     = errors.New("request body is not valid JSON")
+	errEditRunningEntry    = errors.New("cannot set a duration on a running entry; stop it first")
+	errNoFieldsToUpdate    = errors.New("no fields to update; provide description, duration, billable, or date")
 )
 
 // apiEntry is the JSON representation of a time entry returned by the API.
@@ -113,6 +118,18 @@ func (a *App) apiAuthMiddleware(next http.Handler) http.Handler {
 		ctx := context.WithValue(req.Context(), userContextKey, user)
 		next.ServeHTTP(writer, req.WithContext(ctx))
 	})
+}
+
+// parseAPIEntryID parses the {id} route variable, writing a JSON error on failure.
+func parseAPIEntryID(writer http.ResponseWriter, req *http.Request) (int, bool) {
+	entryID, err := strconv.Atoi(mux.Vars(req)["id"])
+	if err != nil {
+		writeAPIError(writer, http.StatusBadRequest, "invalid entry id in URL; expected /api/v1/entries/{id}")
+
+		return 0, false
+	}
+
+	return entryID, true
 }
 
 // requireAPIUser returns the authenticated user or writes a JSON 401 response.
@@ -308,6 +325,153 @@ func (a *App) handleAPIEntries(writer http.ResponseWriter, req *http.Request) {
 		To:      toDate.Format(dateFormat),
 		Entries: toAPIEntries(entries),
 	})
+}
+
+// updateEntryRequest is the JSON body accepted by handleAPIUpdateEntry.
+// Pointer fields distinguish "not provided" from zero values.
+type updateEntryRequest struct {
+	Description *string `json:"description"`
+	Duration    *string `json:"duration"` // e.g. "1:30" or "1.5" (hours)
+	Billable    *bool   `json:"billable"`
+	Date        *string `json:"date"` // YYYY-MM-DD
+}
+
+// applyEntryUpdate applies the requested changes to the entry.
+func applyEntryUpdate(entry *TimeEntry, body updateEntryRequest) error {
+	if body.Description == nil && body.Duration == nil && body.Billable == nil && body.Date == nil {
+		return errNoFieldsToUpdate
+	}
+
+	if body.Description != nil {
+		description := strings.TrimSpace(*body.Description)
+		if description == "" {
+			return errDescriptionRequired
+		}
+
+		entry.Description = description
+	}
+
+	if body.Billable != nil {
+		entry.Billable = *body.Billable
+	}
+
+	if body.Date != nil {
+		date, err := time.Parse(dateFormat, *body.Date)
+		if err != nil {
+			return fmt.Errorf("invalid date: %w", err)
+		}
+
+		entry.Date = date
+	}
+
+	return applyDurationUpdate(entry, body.Duration)
+}
+
+// applyDurationUpdate sets a manual duration on a stopped entry.
+func applyDurationUpdate(entry *TimeEntry, durationText *string) error {
+	if durationText == nil {
+		return nil
+	}
+
+	if entry.IsRunning {
+		return errEditRunningEntry
+	}
+
+	duration, err := parseDuration(*durationText)
+	if err != nil {
+		return fmt.Errorf("invalid duration: %w", err)
+	}
+
+	setManualDuration(entry, duration)
+
+	return nil
+}
+
+// handleAPIUpdateEntry updates fields of an existing entry.
+func (a *App) handleAPIUpdateEntry(writer http.ResponseWriter, req *http.Request) {
+	user := requireAPIUser(writer, req)
+	if user == nil {
+		return
+	}
+
+	entryID, ok := parseAPIEntryID(writer, req)
+	if !ok {
+		return
+	}
+
+	var body updateEntryRequest
+
+	err := json.NewDecoder(http.MaxBytesReader(nil, req.Body, maxAPIBodySize)).Decode(&body)
+	if err != nil {
+		writeAPIError(writer, http.StatusBadRequest,
+			`invalid request: expected JSON like `+
+				`{"description": "task", "duration": "1:30", "billable": false, "date": "2026-03-02"} `+
+				"(all fields optional): "+err.Error())
+
+		return
+	}
+
+	ctx := req.Context()
+
+	entry, err := a.store.GetEntry(ctx, user.ID, entryID)
+	if err != nil {
+		writeAPIError(writer, http.StatusNotFound, "entry not found")
+
+		return
+	}
+
+	err = applyEntryUpdate(&entry, body)
+	if err != nil {
+		writeAPIError(writer, http.StatusBadRequest, err.Error())
+
+		return
+	}
+
+	err = a.store.UpdateEntry(ctx, entry)
+	if err != nil {
+		log.Printf("Error updating entry: %v", err)
+		writeAPIError(writer, http.StatusInternalServerError, "internal server error")
+
+		return
+	}
+
+	writeAPIJSON(writer, http.StatusOK, struct {
+		Updated apiEntry `json:"updated"`
+	}{Updated: toAPIEntry(entry)})
+}
+
+// handleAPIDeleteEntry deletes an entry and returns it as a receipt.
+func (a *App) handleAPIDeleteEntry(writer http.ResponseWriter, req *http.Request) {
+	user := requireAPIUser(writer, req)
+	if user == nil {
+		return
+	}
+
+	entryID, ok := parseAPIEntryID(writer, req)
+	if !ok {
+		return
+	}
+
+	ctx := req.Context()
+
+	entry, err := a.store.GetEntry(ctx, user.ID, entryID)
+	if err != nil {
+		writeAPIError(writer, http.StatusNotFound, "entry not found")
+
+		return
+	}
+
+	err = a.deleteEntry(ctx, user.ID, entryID)
+	if err != nil {
+		log.Printf("Error deleting entry: %v", err)
+		writeAPIError(writer, http.StatusInternalServerError, "internal server error")
+
+		return
+	}
+
+	writeAPIJSON(writer, http.StatusOK, struct {
+		Deleted apiEntry `json:"deleted"`
+	}{Deleted: toAPIEntry(entry)})
 }
 
 // handleAPIExport exports a month (?month=YYYY-MM, default: current month) as
