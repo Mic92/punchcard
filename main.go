@@ -1328,6 +1328,15 @@ func newRouter(app *App) (*mux.Router, error) {
 
 	router.PathPrefix("/static/").Handler(http.StripPrefix("/static/", http.FileServer(http.FS(staticSub))))
 
+	// JSON API for the CLI and other integrations, authenticated via API keys.
+	apiRoutes := router.PathPrefix("/api/v1").Subrouter()
+	apiRoutes.Use(app.apiAuthMiddleware)
+	apiRoutes.HandleFunc("/status", app.handleAPIStatus).Methods("GET")
+	apiRoutes.HandleFunc("/timers/start", app.handleAPIStartTimer).Methods("POST")
+	apiRoutes.HandleFunc("/timers/stop", app.handleAPIStopTimer).Methods("POST")
+	apiRoutes.HandleFunc("/entries", app.handleAPIEntries).Methods("GET")
+	apiRoutes.HandleFunc("/export", app.handleAPIExport).Methods("GET")
+
 	// Application routes behind authentication
 	appRoutes := router.NewRoute().Subrouter()
 
