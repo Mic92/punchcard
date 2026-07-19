@@ -1,12 +1,14 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 )
@@ -17,7 +19,7 @@ Usage:
   punch <command> [options]
 
 Commands:
-  setup     Save server URL and API key (punch setup --url URL --token KEY)
+  setup     Save server config (punch setup --url URL [--token-command CMD])
   start     Start a timer:  punch start "task description" [--date YYYY-MM-DD]
   stop      Stop the running timer
   status    Show the running timer and today's totals
@@ -32,9 +34,12 @@ Options accepted by every command:
   --help    Show command-specific help
 
 Configuration:
-  punch setup writes ~/.config/punchcard/config.json. The environment
-  variables PUNCHCARD_URL and PUNCHCARD_TOKEN override the config file.
-  API keys are created on the punchcard profile page.
+  punch setup writes ~/.config/punchcard/config.json. API keys are created on
+  the punchcard profile page and are never passed as command line arguments:
+  use --token-command (e.g. "pass show punchcard") to fetch the key from a
+  password manager, or export PUNCHCARD_TOKEN before running setup to store
+  it in the config file. PUNCHCARD_URL and PUNCHCARD_TOKEN always override
+  the config file.
 
 Exit codes:
   0 success, 1 error (message on stderr), 2 usage error
@@ -69,7 +74,10 @@ var (
 	errNotConfigured = errors.New(
 		"no server configured: run 'punch setup --url <server-url> --token <api-key>' " +
 			"or set PUNCHCARD_URL and PUNCHCARD_TOKEN (create an API key on the profile page)")
-	errURLAndTokenRequired = errors.New("both --url and --token are required")
+	errURLAndTokenRequired = errors.New(
+		"--url plus an API key are required; pass the key via --token-command " +
+			"(e.g. 'pass show punchcard') or the PUNCHCARD_TOKEN environment variable")
+	errTokenCommandEmpty   = errors.New("token command produced no output")
 	errUnknownCommand      = errors.New("unknown command")
 	errDescriptionRequired = errors.New("a task description is required, e.g. punch start \"write report\"")
 	errEntryIDRequired     = errors.New("an entry id is required; find it with 'punch entries'")
@@ -77,10 +85,13 @@ var (
 	errNoEditFields        = errors.New("nothing to change; pass --description, --duration, --billable, or --date")
 )
 
-// cliConfig is the on-disk configuration written by 'punch setup'.
+// cliConfig is the on-disk configuration written by 'punch setup'. Token and
+// TokenCommand are alternatives: TokenCommand is a shell command whose output
+// is the API key, so the secret never has to live in the config file.
 type cliConfig struct {
-	URL   string `json:"url"`
-	Token string `json:"token"`
+	URL          string `json:"url"`
+	Token        string `json:"token,omitempty"`
+	TokenCommand string `json:"token_command,omitempty"`
 }
 
 // configPath returns the path of the CLI configuration file, following the
@@ -98,35 +109,23 @@ func configPath() (string, error) {
 // config file. Environment variables win so scripts can override the file.
 func loadConfig() (cliConfig, error) {
 	config := cliConfig{
-		URL:   os.Getenv("PUNCHCARD_URL"),
-		Token: os.Getenv("PUNCHCARD_TOKEN"),
+		URL:          os.Getenv("PUNCHCARD_URL"),
+		Token:        os.Getenv("PUNCHCARD_TOKEN"),
+		TokenCommand: "",
 	}
 
 	if config.URL != "" && config.Token != "" {
 		return config, nil
 	}
 
-	path, err := configPath()
+	err := mergeFileConfig(&config)
 	if err != nil {
 		return cliConfig{}, err
 	}
 
-	data, err := os.ReadFile(path) //nolint:gosec // Fixed, user-owned config path.
-	if err == nil {
-		var fileConfig cliConfig
-
-		err = json.Unmarshal(data, &fileConfig)
-		if err != nil {
-			return cliConfig{}, fmt.Errorf("failed to parse %s: %w", path, err)
-		}
-
-		if config.URL == "" {
-			config.URL = fileConfig.URL
-		}
-
-		if config.Token == "" {
-			config.Token = fileConfig.Token
-		}
+	err = resolveToken(&config)
+	if err != nil {
+		return cliConfig{}, err
 	}
 
 	if config.URL == "" || config.Token == "" {
@@ -134,6 +133,60 @@ func loadConfig() (cliConfig, error) {
 	}
 
 	return config, nil
+}
+
+// mergeFileConfig fills unset fields from the config file, if it exists.
+func mergeFileConfig(config *cliConfig) error {
+	path, err := configPath()
+	if err != nil {
+		return err
+	}
+
+	data, err := os.ReadFile(path) //nolint:gosec // Fixed, user-owned config path.
+	if err != nil {
+		return nil //nolint:nilerr // A missing config file is fine; env vars may be enough.
+	}
+
+	var fileConfig cliConfig
+
+	err = json.Unmarshal(data, &fileConfig)
+	if err != nil {
+		return fmt.Errorf("failed to parse %s: %w", path, err)
+	}
+
+	if config.URL == "" {
+		config.URL = fileConfig.URL
+	}
+
+	if config.Token == "" {
+		config.Token = fileConfig.Token
+		config.TokenCommand = fileConfig.TokenCommand
+	}
+
+	return nil
+}
+
+// resolveToken runs the configured token command (if any) to obtain the API key.
+func resolveToken(config *cliConfig) error {
+	if config.Token != "" || config.TokenCommand == "" {
+		return nil
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), requestTimeout)
+	defer cancel()
+
+	// The user configured this command themselves, so executing it is intended.
+	output, err := exec.CommandContext(ctx, "sh", "-c", config.TokenCommand).Output() //nolint:gosec // G204
+	if err != nil {
+		return fmt.Errorf("token command %q failed: %w", config.TokenCommand, err)
+	}
+
+	config.Token = strings.TrimSpace(string(output))
+	if config.Token == "" {
+		return fmt.Errorf("%w: %q", errTokenCommandEmpty, config.TokenCommand)
+	}
+
+	return nil
 }
 
 // saveConfig writes the configuration file with owner-only permissions since
@@ -253,30 +306,51 @@ func newFlagSet(name string, stdout io.Writer, jsonOut *bool) *flag.FlagSet {
 }
 
 // cmdSetup validates the credentials against the server and saves them.
+// The API key is never accepted as a command line argument (it would end up
+// in shell history and process listings): it comes from --token-command or
+// from the PUNCHCARD_TOKEN environment variable.
 func cmdSetup(args []string, stdout io.Writer) error {
 	var (
-		jsonOut   bool
-		serverURL string
-		apiKey    string
+		jsonOut      bool
+		serverURL    string
+		tokenCommand string
 	)
 
 	flags := newFlagSet("setup", stdout, &jsonOut)
 	flags.StringVar(&serverURL, "url", "", "punchcard server URL, e.g. https://punchcard.example.com")
-	flags.StringVar(&apiKey, "token", "", "API key from the punchcard profile page")
+	flags.StringVar(&tokenCommand, "token-command", "",
+		"shell command that prints the API key, e.g. 'pass show punchcard'")
 
 	err := flags.Parse(args)
 	if err != nil {
 		return fmt.Errorf("failed to parse flags: %w", err)
 	}
 
-	if serverURL == "" || apiKey == "" {
+	// Prefer the token command; fall back to the environment for one-off setup.
+	apiKey := ""
+	if tokenCommand == "" {
+		apiKey = os.Getenv("PUNCHCARD_TOKEN")
+	}
+
+	if serverURL == "" || (apiKey == "" && tokenCommand == "") {
 		return errURLAndTokenRequired
 	}
 
-	config := cliConfig{URL: strings.TrimRight(serverURL, "/"), Token: apiKey}
+	config := cliConfig{
+		URL:          strings.TrimRight(serverURL, "/"),
+		Token:        apiKey,
+		TokenCommand: tokenCommand,
+	}
 
-	// Fail early with a clear message when the URL or key is wrong.
-	err = newClient(config, jsonOut).ping()
+	// Fail early with a clear message when the URL, key, or command is wrong.
+	resolved := config
+
+	err = resolveToken(&resolved)
+	if err != nil {
+		return err
+	}
+
+	err = newClient(resolved, jsonOut).ping()
 	if err != nil {
 		return fmt.Errorf("could not reach the server with these credentials: %w", err)
 	}
