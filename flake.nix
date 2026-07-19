@@ -25,6 +25,16 @@
         in
         rec {
           punchcard = pkgs.callPackage ./nix/package.nix { inherit version; };
+          # Command line client only, for machines that just talk to a server.
+          punch = punchcard.overrideAttrs (old: {
+            pname = "punch";
+            name = "punch-${version}";
+            subPackages = [ "cmd/punch" ];
+            meta = old.meta // {
+              description = "Command line client for punchcard";
+              mainProgram = "punch";
+            };
+          });
           default = punchcard;
         }
       );

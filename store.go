@@ -10,6 +10,26 @@ import (
 // errUserNotFound is returned when no user matches the given OIDC subject.
 var errUserNotFound = errors.New("user not found")
 
+// errTokenNotFound is returned when no API token matches the given hash.
+var errTokenNotFound = errors.New("api token not found")
+
+// APIToken describes a personal API token; the secret itself is never stored.
+type APIToken struct {
+	ID         int
+	Name       string
+	CreatedAt  time.Time
+	LastUsedAt time.Time // zero means never used
+	ExpiresAt  time.Time // zero means no expiry
+}
+
+// APITokenAuth is the result of looking up a token hash: the owning user plus
+// the token metadata needed to validate and touch it.
+type APITokenAuth struct {
+	TokenID   int
+	ExpiresAt time.Time // zero means no expiry
+	User      User
+}
+
 // EntryStore provides time entry persistence.
 type EntryStore interface {
 	ListEntriesForDay(ctx context.Context, userID int, dayStart, dayEnd time.Time) ([]TimeEntry, error)
@@ -32,6 +52,16 @@ type SessionStore interface {
 	DeleteExpiredSessions(ctx context.Context, now time.Time) error
 }
 
+// TokenStore provides API token persistence. Only SHA-256 hashes of tokens
+// are stored.
+type TokenStore interface {
+	CreateAPIToken(ctx context.Context, userID int, name, tokenHash string, createdAt, expiresAt time.Time) (int, error)
+	GetAPITokenAuth(ctx context.Context, tokenHash string) (APITokenAuth, error)
+	TouchAPIToken(ctx context.Context, tokenID int, usedAt time.Time) error
+	ListAPITokens(ctx context.Context, userID int) ([]APIToken, error)
+	DeleteAPIToken(ctx context.Context, userID, tokenID int) (int64, error)
+}
+
 // UserStore provides user persistence.
 type UserStore interface {
 	GetUserByOIDCSubject(ctx context.Context, subject string) (*User, error)
@@ -44,6 +74,7 @@ type UserStore interface {
 type Store interface {
 	EntryStore
 	SessionStore
+	TokenStore
 	UserStore
 }
 
@@ -86,6 +117,24 @@ func nullUnix(value time.Time) sql.NullInt64 {
 	}
 
 	return sql.NullInt64{Int64: value.Unix(), Valid: true}
+}
+
+// nullTime converts a time into a nullable time; the zero time maps to NULL.
+func nullTime(value time.Time) sql.NullTime {
+	if value.IsZero() {
+		return sql.NullTime{Time: time.Time{}, Valid: false}
+	}
+
+	return sql.NullTime{Time: value, Valid: true}
+}
+
+// fromNullTime converts a nullable time into a time; NULL maps to the zero time.
+func fromNullTime(value sql.NullTime) time.Time {
+	if !value.Valid {
+		return time.Time{}
+	}
+
+	return value.Time
 }
 
 // toUser converts raw user columns shared by both backends into a User.

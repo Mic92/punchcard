@@ -41,6 +41,69 @@
             </div>
         </div>
 
+        <div class="user-details token-section">
+            <h2>API Keys</h2>
+            <p class="section-hint">
+                API keys let the <code>punch</code> command line tool and other integrations
+                start/stop timers and export timesheets on your behalf. Treat them like passwords.
+            </p>
+
+            {{if .NewToken}}
+            <div class="token-reveal" role="alert">
+                <p><strong>Key created.</strong> Copy it now &ndash; it will not be shown again.</p>
+                <div class="token-copy-row">
+                    <input type="text" class="token-value" id="new-token" value="{{.NewToken}}" readonly
+                           onclick="this.select()" aria-label="New API key">
+                    <button type="button" class="btn btn-primary"
+                            onclick="navigator.clipboard.writeText(document.getElementById('new-token').value); this.textContent='Copied!'">Copy</button>
+                </div>
+                <p class="token-usage">Use it with the CLI: <code>PUNCHCARD_TOKEN=&lt;key&gt; punch setup --url &lt;server-url&gt;</code></p>
+            </div>
+            {{end}}
+
+            {{if .TokenError}}
+            <p class="token-error" role="alert">{{.TokenError}}</p>
+            {{end}}
+
+            <form method="post" action="/profile/tokens" class="token-form">
+                <input type="text" name="name" placeholder="What is this key for? e.g. laptop CLI"
+                       maxlength="100" required aria-label="Key name">
+                <select name="expires_days" aria-label="Key expiry">
+                    <option value="90" selected>Expires in 90 days</option>
+                    <option value="30">Expires in 30 days</option>
+                    <option value="365">Expires in 1 year</option>
+                    <option value="">Never expires</option>
+                </select>
+                <button type="submit" class="btn btn-primary">Create key</button>
+            </form>
+
+            {{if .Tokens}}
+            <table class="token-table">
+                <thead>
+                    <tr><th>Name</th><th>Created</th><th>Last used</th><th>Expires</th><th></th></tr>
+                </thead>
+                <tbody>
+                    {{range .Tokens}}
+                    <tr>
+                        <td>{{.Name}}</td>
+                        <td>{{.CreatedAt.Format "Jan 2, 2006"}}</td>
+                        <td>{{if .LastUsedAt.IsZero}}Never{{else}}{{.LastUsedAt.Format "Jan 2, 2006"}}{{end}}</td>
+                        <td>{{if .ExpiresAt.IsZero}}Never{{else}}{{.ExpiresAt.Format "Jan 2, 2006"}}{{end}}</td>
+                        <td>
+                            <form method="post" action="/profile/tokens/{{.ID}}/delete"
+                                  onsubmit="return confirm('Revoke key “{{.Name}}”? Anything using it will stop working immediately.')">
+                                <button type="submit" class="btn btn-danger btn-small">Revoke</button>
+                            </form>
+                        </td>
+                    </tr>
+                    {{end}}
+                </tbody>
+            </table>
+            {{else}}
+            <p class="token-empty">No API keys yet. Create one to use the CLI or the HTTP API.</p>
+            {{end}}
+        </div>
+
         <div class="user-details">
             <h2>Account Details</h2>
             <div class="detail-row">

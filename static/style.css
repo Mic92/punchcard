@@ -1034,6 +1034,116 @@ a {
     color: var(--text);
 }
 
+/* API keys on the profile page */
+.token-section {
+    margin-bottom: 1.5rem;
+}
+
+.section-hint {
+    margin: 0 0 1rem 0;
+    color: var(--text-muted);
+    font-size: 0.9rem;
+}
+
+.token-form {
+    display: flex;
+    gap: 8px;
+    flex-wrap: wrap;
+    margin-bottom: 1rem;
+}
+
+.token-form input[type="text"],
+.token-form select {
+    padding: 10px 12px;
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius-sm);
+    background: var(--surface);
+    color: var(--text);
+    font-size: 14px;
+}
+
+.token-form input[type="text"] {
+    flex: 1;
+    min-width: 220px;
+}
+
+.token-reveal {
+    background: var(--success-soft);
+    border: 1px solid var(--success-border);
+    border-radius: var(--radius-md);
+    padding: 12px 14px;
+    margin-bottom: 1rem;
+    font-size: 0.9rem;
+}
+
+.token-reveal p {
+    margin: 0 0 8px 0;
+}
+
+.token-copy-row {
+    display: flex;
+    gap: 8px;
+}
+
+.token-value {
+    flex: 1;
+    font-family: var(--font-mono);
+    font-size: 13px;
+    padding: 10px 12px;
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius-sm);
+    background: var(--surface);
+    color: var(--text);
+}
+
+.token-usage {
+    color: var(--text-muted);
+}
+
+.token-error {
+    color: var(--danger);
+    font-size: 0.9rem;
+}
+
+.token-empty {
+    color: var(--text-muted);
+    font-size: 0.9rem;
+    margin: 0;
+}
+
+.token-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 0.9rem;
+}
+
+.token-table th {
+    text-align: left;
+    color: var(--text-muted);
+    font-weight: 600;
+    padding: 0.5rem 0.5rem 0.5rem 0;
+    border-bottom: 1px solid var(--border);
+}
+
+.token-table td {
+    padding: 0.6rem 0.5rem 0.6rem 0;
+    border-bottom: 1px solid var(--border);
+    color: var(--text);
+}
+
+.token-table tr:last-child td {
+    border-bottom: none;
+}
+
+.token-table form {
+    margin: 0;
+}
+
+.btn-small {
+    padding: 6px 12px;
+    font-size: 13px;
+}
+
 /* Responsive */
 @media (max-width: 700px) {
     body {

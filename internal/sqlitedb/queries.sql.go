@@ -33,6 +33,33 @@ func (q *Queries) CountRunningEntries(ctx context.Context, userID int64) (int64,
 	return count, err
 }
 
+const createAPIToken = `-- name: CreateAPIToken :one
+INSERT INTO api_tokens (user_id, name, token_hash, created_at, expires_at)
+VALUES (?, ?, ?, ?, ?)
+RETURNING id
+`
+
+type CreateAPITokenParams struct {
+	UserID    int64
+	Name      string
+	TokenHash string
+	CreatedAt time.Time
+	ExpiresAt sql.NullTime
+}
+
+func (q *Queries) CreateAPIToken(ctx context.Context, arg CreateAPITokenParams) (int64, error) {
+	row := q.db.QueryRowContext(ctx, createAPIToken,
+		arg.UserID,
+		arg.Name,
+		arg.TokenHash,
+		arg.CreatedAt,
+		arg.ExpiresAt,
+	)
+	var id int64
+	err := row.Scan(&id)
+	return id, err
+}
+
 const createSession = `-- name: CreateSession :exec
 INSERT INTO sessions (id, user_id, expires_at, created_at)
 VALUES (?, ?, ?, ?)
@@ -111,6 +138,23 @@ func (q *Queries) CreateUser(ctx context.Context, arg CreateUserParams) (int64, 
 	return id, err
 }
 
+const deleteAPIToken = `-- name: DeleteAPIToken :execrows
+DELETE FROM api_tokens WHERE id = ? AND user_id = ?
+`
+
+type DeleteAPITokenParams struct {
+	ID     int64
+	UserID int64
+}
+
+func (q *Queries) DeleteAPIToken(ctx context.Context, arg DeleteAPITokenParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, deleteAPIToken, arg.ID, arg.UserID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
 const deleteExpiredSessions = `-- name: DeleteExpiredSessions :exec
 DELETE FROM sessions WHERE expires_at < ?
 `
@@ -144,6 +188,40 @@ func (q *Queries) DeleteTimeEntry(ctx context.Context, arg DeleteTimeEntryParams
 		return 0, err
 	}
 	return result.RowsAffected()
+}
+
+const getAPITokenUser = `-- name: GetAPITokenUser :one
+SELECT t.id AS token_id, t.expires_at, u.id, u.oidc_subject, u.email, u.name, u.created_at, u.last_login_at
+FROM api_tokens t
+JOIN users u ON t.user_id = u.id
+WHERE t.token_hash = ?
+`
+
+type GetAPITokenUserRow struct {
+	TokenID     int64
+	ExpiresAt   sql.NullTime
+	ID          int64
+	OidcSubject string
+	Email       string
+	Name        string
+	CreatedAt   time.Time
+	LastLoginAt time.Time
+}
+
+func (q *Queries) GetAPITokenUser(ctx context.Context, tokenHash string) (GetAPITokenUserRow, error) {
+	row := q.db.QueryRowContext(ctx, getAPITokenUser, tokenHash)
+	var i GetAPITokenUserRow
+	err := row.Scan(
+		&i.TokenID,
+		&i.ExpiresAt,
+		&i.ID,
+		&i.OidcSubject,
+		&i.Email,
+		&i.Name,
+		&i.CreatedAt,
+		&i.LastLoginAt,
+	)
+	return i, err
 }
 
 const getSessionUser = `-- name: GetSessionUser :one
@@ -215,6 +293,49 @@ func (q *Queries) GetUserByOIDCSubject(ctx context.Context, oidcSubject string) 
 		&i.LastLoginAt,
 	)
 	return i, err
+}
+
+const listAPITokens = `-- name: ListAPITokens :many
+SELECT id, name, created_at, last_used_at, expires_at FROM api_tokens
+WHERE user_id = ?
+ORDER BY created_at DESC
+`
+
+type ListAPITokensRow struct {
+	ID         int64
+	Name       string
+	CreatedAt  time.Time
+	LastUsedAt sql.NullTime
+	ExpiresAt  sql.NullTime
+}
+
+func (q *Queries) ListAPITokens(ctx context.Context, userID int64) ([]ListAPITokensRow, error) {
+	rows, err := q.db.QueryContext(ctx, listAPITokens, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListAPITokensRow{}
+	for rows.Next() {
+		var i ListAPITokensRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.Name,
+			&i.CreatedAt,
+			&i.LastUsedAt,
+			&i.ExpiresAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const listEntries = `-- name: ListEntries :many
@@ -381,6 +502,20 @@ func (q *Queries) ListRunningEntries(ctx context.Context, userID int64) ([]TimeE
 		return nil, err
 	}
 	return items, nil
+}
+
+const touchAPIToken = `-- name: TouchAPIToken :exec
+UPDATE api_tokens SET last_used_at = ? WHERE id = ?
+`
+
+type TouchAPITokenParams struct {
+	LastUsedAt sql.NullTime
+	ID         int64
+}
+
+func (q *Queries) TouchAPIToken(ctx context.Context, arg TouchAPITokenParams) error {
+	_, err := q.db.ExecContext(ctx, touchAPIToken, arg.LastUsedAt, arg.ID)
+	return err
 }
 
 const updateTimeEntry = `-- name: UpdateTimeEntry :exec

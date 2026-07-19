@@ -39,6 +39,28 @@ SELECT COUNT(*) FROM time_entries WHERE user_id = ? AND is_running = TRUE;
 -- name: CountEntries :one
 SELECT COUNT(*) FROM time_entries WHERE user_id = ?;
 
+-- name: CreateAPIToken :one
+INSERT INTO api_tokens (user_id, name, token_hash, created_at, expires_at)
+VALUES (?, ?, ?, ?, ?)
+RETURNING id;
+
+-- name: GetAPITokenUser :one
+SELECT t.id AS token_id, t.expires_at, u.id, u.oidc_subject, u.email, u.name, u.created_at, u.last_login_at
+FROM api_tokens t
+JOIN users u ON t.user_id = u.id
+WHERE t.token_hash = ?;
+
+-- name: TouchAPIToken :exec
+UPDATE api_tokens SET last_used_at = ? WHERE id = ?;
+
+-- name: ListAPITokens :many
+SELECT id, name, created_at, last_used_at, expires_at FROM api_tokens
+WHERE user_id = ?
+ORDER BY created_at DESC;
+
+-- name: DeleteAPIToken :execrows
+DELETE FROM api_tokens WHERE id = ? AND user_id = ?;
+
 -- name: CreateSession :exec
 INSERT INTO sessions (id, user_id, expires_at, created_at)
 VALUES (?, ?, ?, ?);

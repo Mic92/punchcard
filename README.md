@@ -21,6 +21,7 @@
 - **Billable Tracking**: Mark time entries as billable/non-billable with visual indicators
 - **Kimai JSON export**: Times can be exported as Kimai-compatible JSON (see [Importing to Kimai](#importing-to-kimai))
 - **Billable/Unbillable**: Each time entry has a billable checkbox
+- **API keys & CLI**: Personal API keys (profile page) unlock a JSON API and the `punch` CLI for starting/stopping timers and exporting timesheets from the terminal or scripts
 
 All time entries (both billable and non-billable) are included in exports with
 correct status. Unbillable don't count towards the monthly and weekly total in
@@ -45,6 +46,49 @@ For local development you can bypass OIDC entirely:
 ```bash
 PUNCHCARD_DEV_USER=dev@example.com  # Log every request in as this user (never use in production)
 ```
+
+### CLI (`punch`)
+
+Create an API key on your profile page (**API Keys** section), then configure
+the CLI once. The key is never passed as a command line argument; use a
+password manager command or the `PUNCHCARD_TOKEN` environment variable:
+
+```bash
+punch setup --url https://punchcard.example.com --token-command "pass show punchcard"
+# or: PUNCHCARD_TOKEN=pc_... punch setup --url https://punchcard.example.com
+```
+
+Day-to-day usage:
+
+```bash
+punch start "write report"      # start a timer (stops any other running timer)
+punch status                    # show running timer and today's totals
+punch stop                      # stop the running timer
+punch entries --from 2026-03-01 --to 2026-03-31   # list entries (with IDs)
+punch edit 42 --duration 1:30 --billable false    # fix up an entry
+punch delete 42                                   # delete an entry
+punch export --month 2026-03 -o march.json        # Kimai-compatible export
+```
+
+Every command accepts `--json` for stable, machine-readable output, which also
+makes the CLI easy to drive from scripts and LLM agents. Configuration lives in
+`~/.config/punchcard/config.json`; the environment variables `PUNCHCARD_URL`
+and `PUNCHCARD_TOKEN` override it.
+
+### HTTP API
+
+All endpoints live under `/api/v1` and authenticate with
+`Authorization: Bearer <api-key>`:
+
+| Endpoint | Description |
+|----------|-------------|
+| `GET /api/v1/status` | Running timer and today's totals |
+| `POST /api/v1/timers/start` | Start a timer: `{"description": "task", "date": "2026-03-02"}` (date optional) |
+| `POST /api/v1/timers/stop` | Stop all running timers |
+| `GET /api/v1/entries?from=YYYY-MM-DD&to=YYYY-MM-DD` | List entries (default: today) |
+| `PATCH /api/v1/entries/{id}` | Update `description`, `duration`, `billable`, and/or `date` |
+| `DELETE /api/v1/entries/{id}` | Delete an entry (returns it as a receipt) |
+| `GET /api/v1/export?month=YYYY-MM` | Kimai-compatible JSON export (default: current month) |
 
 ### Importing to Kimai
 

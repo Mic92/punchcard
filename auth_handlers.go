@@ -249,24 +249,42 @@ func (a *App) handleLoginPage(writer http.ResponseWriter, req *http.Request) {
 
 // handleUserProfile shows user profile information.
 func (a *App) handleUserProfile(writer http.ResponseWriter, req *http.Request) {
-	user := GetUserFromContext(req)
+	user := requireUser(writer, req)
 	if user == nil {
-		http.Error(writer, "User not found", http.StatusUnauthorized)
+		return
+	}
+
+	a.renderProfile(writer, req, user, "", "")
+}
+
+// renderProfile renders the profile page. newToken is a freshly created API
+// token to reveal once; tokenError is a validation message for the token form.
+func (a *App) renderProfile(writer http.ResponseWriter, req *http.Request, user *User, newToken, tokenError string) {
+	tokens, err := a.store.ListAPITokens(req.Context(), user.ID)
+	if err != nil {
+		log.Printf("Error listing API tokens: %v", err)
+		http.Error(writer, "Internal server error", http.StatusInternalServerError)
 
 		return
 	}
 
 	tmplData := struct {
-		Title string
-		User  *User
-		Stats *UserStats
+		Title      string
+		User       *User
+		Stats      *UserStats
+		Tokens     []APIToken
+		NewToken   string
+		TokenError string
 	}{
-		Title: "Profile - Punchcard",
-		User:  user,
-		Stats: a.getUserStats(req.Context(), user.ID),
+		Title:      "Profile - Punchcard",
+		User:       user,
+		Stats:      a.getUserStats(req.Context(), user.ID),
+		Tokens:     tokens,
+		NewToken:   newToken,
+		TokenError: tokenError,
 	}
 
-	err := a.templates.ExecuteTemplate(writer, "profile.html", tmplData)
+	err = a.templates.ExecuteTemplate(writer, "profile.html", tmplData)
 	if err != nil {
 		log.Printf("Error rendering profile template: %v", err)
 		http.Error(writer, "Internal server error", http.StatusInternalServerError)
