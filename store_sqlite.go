@@ -185,6 +185,84 @@ func (s *sqliteStore) DeleteExpiredSessions(ctx context.Context, now time.Time) 
 	return nil
 }
 
+func (s *sqliteStore) CreateAPIToken(
+	ctx context.Context, userID int, name, tokenHash string, createdAt, expiresAt time.Time,
+) (int, error) {
+	tokenID, err := s.q.CreateAPIToken(ctx, sqlitedb.CreateAPITokenParams{
+		UserID:    int64(userID),
+		Name:      name,
+		TokenHash: tokenHash,
+		CreatedAt: createdAt,
+		ExpiresAt: nullTime(expiresAt),
+	})
+	if err != nil {
+		return 0, fmt.Errorf("failed to insert api token: %w", err)
+	}
+
+	return int(tokenID), nil
+}
+
+func (s *sqliteStore) GetAPITokenAuth(ctx context.Context, tokenHash string) (APITokenAuth, error) {
+	row, err := s.q.GetAPITokenUser(ctx, tokenHash)
+	if errors.Is(err, sql.ErrNoRows) {
+		return APITokenAuth{}, errTokenNotFound
+	}
+
+	if err != nil {
+		return APITokenAuth{}, fmt.Errorf("failed to look up api token: %w", err)
+	}
+
+	return APITokenAuth{
+		TokenID:   int(row.TokenID),
+		ExpiresAt: fromNullTime(row.ExpiresAt),
+		User:      *toUser(row.ID, row.OidcSubject, row.Email, row.Name, row.CreatedAt, row.LastLoginAt),
+	}, nil
+}
+
+func (s *sqliteStore) TouchAPIToken(ctx context.Context, tokenID int, usedAt time.Time) error {
+	err := s.q.TouchAPIToken(ctx, sqlitedb.TouchAPITokenParams{
+		LastUsedAt: nullTime(usedAt),
+		ID:         int64(tokenID),
+	})
+	if err != nil {
+		return fmt.Errorf("failed to touch api token: %w", err)
+	}
+
+	return nil
+}
+
+func (s *sqliteStore) ListAPITokens(ctx context.Context, userID int) ([]APIToken, error) {
+	rows, err := s.q.ListAPITokens(ctx, int64(userID))
+	if err != nil {
+		return nil, fmt.Errorf("failed to list api tokens: %w", err)
+	}
+
+	tokens := make([]APIToken, 0, len(rows))
+	for _, row := range rows {
+		tokens = append(tokens, APIToken{
+			ID:         int(row.ID),
+			Name:       row.Name,
+			CreatedAt:  row.CreatedAt,
+			LastUsedAt: fromNullTime(row.LastUsedAt),
+			ExpiresAt:  fromNullTime(row.ExpiresAt),
+		})
+	}
+
+	return tokens, nil
+}
+
+func (s *sqliteStore) DeleteAPIToken(ctx context.Context, userID, tokenID int) (int64, error) {
+	deleted, err := s.q.DeleteAPIToken(ctx, sqlitedb.DeleteAPITokenParams{
+		ID:     int64(tokenID),
+		UserID: int64(userID),
+	})
+	if err != nil {
+		return 0, fmt.Errorf("failed to delete api token: %w", err)
+	}
+
+	return deleted, nil
+}
+
 func (s *sqliteStore) GetUserByOIDCSubject(ctx context.Context, subject string) (*User, error) {
 	row, err := s.q.GetUserByOIDCSubject(ctx, subject)
 	if errors.Is(err, sql.ErrNoRows) {
