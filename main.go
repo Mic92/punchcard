@@ -1349,6 +1349,8 @@ func newRouter(app *App) (*mux.Router, error) {
 	}
 
 	appRoutes.HandleFunc("/profile", app.handleUserProfile).Methods("GET")
+	appRoutes.HandleFunc("/profile/tokens", app.handleCreateToken).Methods("POST")
+	appRoutes.HandleFunc("/profile/tokens/{id}/delete", app.handleDeleteToken).Methods("POST")
 	appRoutes.HandleFunc("/running-status", app.handleRunningStatus).Methods("GET")
 	appRoutes.HandleFunc("/", app.handleIndex).Methods("GET")
 	appRoutes.HandleFunc("/month/{month:[0-9]{4}-[0-9]{2}}", app.handleMonthView).Methods("GET")
