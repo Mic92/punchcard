@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/coreos/go-oidc/v3/oidc"
@@ -60,35 +61,22 @@ type OIDCConfig struct {
 
 // AuthService handles authentication operations.
 type AuthService struct {
-	store    Store
-	config   OIDCConfig
+	store  Store
+	config OIDCConfig
+
+	mu       sync.Mutex
 	provider *oidc.Provider
 	oauth2   oauth2.Config
 }
 
-// NewAuthService creates a new authentication service.
-func NewAuthService(store Store, config OIDCConfig) (*AuthService, error) {
-	ctx := context.Background()
+// NewAuthService creates a new authentication service. OIDC discovery
+// happens lazily so the service can start while the issuer is unreachable.
+func NewAuthService(store Store, config OIDCConfig) *AuthService {
+	svc := new(AuthService)
+	svc.store = store
+	svc.config = config
 
-	provider, err := oidc.NewProvider(ctx, config.IssuerURL)
-	if err != nil {
-		return nil, fmt.Errorf("failed to create OIDC provider: %w", err)
-	}
-
-	oauth2Config := oauth2.Config{
-		ClientID:     config.ClientID,
-		ClientSecret: config.ClientSecret,
-		RedirectURL:  config.RedirectURL,
-		Endpoint:     provider.Endpoint(),
-		Scopes:       []string{oidc.ScopeOpenID, "profile", "email"},
-	}
-
-	return &AuthService{
-		store:    store,
-		config:   config,
-		provider: provider,
-		oauth2:   oauth2Config,
-	}, nil
+	return svc
 }
 
 // GenerateState generates a random state string for OIDC.
@@ -109,13 +97,23 @@ func (a *AuthService) GenerateVerifier() string {
 }
 
 // GetAuthURL returns the OIDC authorization URL with a PKCE S256 challenge.
-func (a *AuthService) GetAuthURL(state, verifier string) string {
-	return a.oauth2.AuthCodeURL(state, oauth2.S256ChallengeOption(verifier))
+func (a *AuthService) GetAuthURL(ctx context.Context, state, verifier string) (string, error) {
+	_, oauth2Config, err := a.getProvider(ctx)
+	if err != nil {
+		return "", err
+	}
+
+	return oauth2Config.AuthCodeURL(state, oauth2.S256ChallengeOption(verifier)), nil
 }
 
 // ExchangeCode exchanges authorization code for tokens and creates/updates user.
 func (a *AuthService) ExchangeCode(ctx context.Context, code, codeVerifier string) (*User, error) {
-	token, err := a.oauth2.Exchange(ctx, code, oauth2.VerifierOption(codeVerifier))
+	provider, oauth2Config, err := a.getProvider(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	token, err := oauth2Config.Exchange(ctx, code, oauth2.VerifierOption(codeVerifier))
 	if err != nil {
 		return nil, fmt.Errorf("failed to exchange code: %w", err)
 	}
@@ -125,7 +123,7 @@ func (a *AuthService) ExchangeCode(ctx context.Context, code, codeVerifier strin
 		return nil, errNoIDToken
 	}
 
-	verifier := a.provider.Verifier(&oidc.Config{
+	verifier := provider.Verifier(&oidc.Config{
 		ClientID:                   a.config.ClientID,
 		SupportedSigningAlgs:       nil,
 		SkipClientIDCheck:          false,
@@ -238,6 +236,30 @@ func (a *AuthService) AuthMiddleware(next http.Handler) http.Handler {
 // based on the configured redirect URL scheme.
 func (a *AuthService) SecureCookies() bool {
 	return strings.HasPrefix(a.config.RedirectURL, "https://")
+}
+
+// getProvider discovers the OIDC provider on first use, retrying on failure.
+func (a *AuthService) getProvider(ctx context.Context) (*oidc.Provider, oauth2.Config, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	if a.provider == nil {
+		provider, err := oidc.NewProvider(ctx, a.config.IssuerURL)
+		if err != nil {
+			return nil, oauth2.Config{}, fmt.Errorf("failed to create OIDC provider: %w", err)
+		}
+
+		a.provider = provider
+		a.oauth2 = oauth2.Config{
+			ClientID:     a.config.ClientID,
+			ClientSecret: a.config.ClientSecret,
+			RedirectURL:  a.config.RedirectURL,
+			Endpoint:     provider.Endpoint(),
+			Scopes:       []string{oidc.ScopeOpenID, "profile", "email"},
+		}
+	}
+
+	return a.provider, a.oauth2, nil
 }
 
 // createOrUpdateUser creates a new user or updates existing one.

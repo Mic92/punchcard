@@ -66,7 +66,14 @@ func (a *App) handleLogin(writer http.ResponseWriter, req *http.Request) {
 	verifier := a.auth.GenerateVerifier()
 	http.SetCookie(writer, a.flowCookie("oauth_verifier", verifier, oauthCookieMaxAge))
 
-	authURL := a.auth.GetAuthURL(state, verifier)
+	authURL, err := a.auth.GetAuthURL(req.Context(), state, verifier)
+	if err != nil {
+		log.Printf("OIDC provider unavailable: %v", err)
+		http.Error(writer, "Login temporarily unavailable", http.StatusServiceUnavailable)
+
+		return
+	}
+
 	http.Redirect(writer, req, authURL, http.StatusFound)
 }
 

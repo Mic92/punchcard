@@ -287,10 +287,7 @@ func NewApp() *App {
 			log.Fatal("OIDC configuration required:", err)
 		}
 
-		authService, err = NewAuthService(store, config.OIDC)
-		if err != nil {
-			log.Fatal("Failed to initialize auth service:", err)
-		}
+		authService = NewAuthService(store, config.OIDC)
 
 		log.Printf("OIDC authentication enabled with issuer: %s", config.OIDC.IssuerURL)
 		log.Printf("Redirect URL: %s", config.OIDC.RedirectURL)
